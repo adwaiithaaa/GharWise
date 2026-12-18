@@ -1,0 +1,237 @@
+import React, { useState } from 'react';
+import { Copy, Eye, ShieldCheck, UserPlus, Users } from 'lucide-react';
+import { useGharWise } from '../../context/GharWiseContext';
+import { getTodayISO } from '../../data/demoData';
+import { getMemberAvailabilityStatus } from '../../services/coordinatorEngine';
+import { HouseholdRole, ScheduleVisibility } from '../../types';
+import { MemberAvatar } from '../common/Illustrations';
+import { StatusBadge } from '../common/StatusBadge';
+
+export const FamilyPage: React.FC = () => {
+  const {
+    currentHousehold,
+    currentUser,
+    members,
+    visibleEvents,
+    inviteMember,
+    updateMemberRole,
+    updateMemberVisibility,
+    can,
+  } = useGharWise();
+
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [role, setRole] = useState<HouseholdRole>('Member');
+  const [copied, setCopied] = useState(false);
+
+  const today = getTodayISO();
+  const now = new Date();
+  const currentHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+
+  const copyInvite = () => {
+    const link = `${window.location.origin}/?invite=${currentHousehold.inviteCode}`;
+    navigator.clipboard?.writeText(link).catch(() => {});
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const handleInvite = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    inviteMember(name, email || `${name.toLowerCase().replace(/\s+/g, '')}@family.demo`, role);
+    setName('');
+    setEmail('');
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-extrabold text-[#1E2B24]">
+            {currentHousehold.name} — Family &amp; Roles
+          </h1>
+          <p className="text-xs sm:text-sm text-[#5E6E64]">
+            Manage member profiles, household roles, invitations, and individual schedule visibility.
+          </p>
+        </div>
+
+        {/* Invite Code Pill */}
+        <div className="flex items-center gap-2 bg-white border border-[#E5DEC9] rounded-2xl px-4 py-2 shadow-sm">
+          <span className="text-xs text-[#6A7970]">Invite Code:</span>
+          <code className="text-xs font-mono font-extrabold text-[#236B45]">
+            {currentHousehold.inviteCode}
+          </code>
+          <button
+            onClick={copyInvite}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#E6F2EA] text-[#236B45] text-xs font-bold hover:bg-[#D8EBE0]"
+          >
+            <Copy className="h-3 w-3" />
+            {copied ? 'Copied Link!' : 'Copy Link'}
+          </button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Members List */}
+        <div className="lg:col-span-8 space-y-4">
+          {members.map((m) => {
+            const avail = getMemberAvailabilityStatus(m, visibleEvents, today, currentHHMM);
+            const canEditVisibility = m.id === currentUser.id || can('manage_roles');
+
+            return (
+              <div
+                key={m.id}
+                className="rounded-3xl bg-white border border-[#EAE3D2] shadow-card p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+              >
+                <div className="flex items-center gap-3.5">
+                  <MemberAvatar member={m} size="lg" />
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-base font-bold text-[#1E2B24]">{m.displayName}</h3>
+                      <StatusBadge
+                        label={m.role}
+                        tone={
+                          m.role === 'Admin'
+                            ? 'purple'
+                            : m.role === 'Parent'
+                            ? 'green'
+                            : m.role === 'Child'
+                            ? 'blue'
+                            : 'neutral'
+                        }
+                      />
+                      {m.id === currentUser.id && <StatusBadge label="You" tone="amber" />}
+                    </div>
+                    <p className="text-xs text-[#6A7970] mt-0.5">{m.email}</p>
+                    <p className="text-xs font-medium text-[#236B45] mt-1">
+                      {avail.status} — {avail.detail}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase text-[#6A7970] mb-1">
+                      Role
+                    </label>
+                    <select
+                      disabled={!can('manage_roles')}
+                      value={m.role}
+                      onChange={(e) => updateMemberRole(m.id, e.target.value as HouseholdRole)}
+                      className="px-2.5 py-1.5 rounded-xl border border-[#DDD5C2] bg-[#FAF7EF] text-xs font-semibold disabled:opacity-60"
+                    >
+                      <option value="Admin">Admin</option>
+                      <option value="Parent">Parent</option>
+                      <option value="Member">Member</option>
+                      <option value="Child">Child</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="flex items-center gap-1 text-[10px] font-bold uppercase text-[#6A7970] mb-1">
+                      <Eye className="h-3 w-3" /> Schedule Visibility
+                    </label>
+                    <select
+                      disabled={!canEditVisibility}
+                      value={m.scheduleVisibility}
+                      onChange={(e) =>
+                        updateMemberVisibility(m.id, e.target.value as ScheduleVisibility)
+                      }
+                      className="px-2.5 py-1.5 rounded-xl border border-[#DDD5C2] bg-[#FAF7EF] text-xs font-semibold disabled:opacity-60"
+                    >
+                      <option value="full">Full Details to Household</option>
+                      <option value="busy_only">Busy / Free Only</option>
+                      <option value="parents_only">Parents &amp; Admins Only</option>
+                      <option value="private">Private (Hidden)</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Invite & Permissions Matrix */}
+        <div className="lg:col-span-4 space-y-6">
+          <form
+            onSubmit={handleInvite}
+            className="rounded-3xl bg-white border border-[#EAE3D2] shadow-card p-5 space-y-3.5"
+          >
+            <div className="flex items-center gap-2">
+              <UserPlus className="h-5 w-5 text-[#236B45]" />
+              <h3 className="text-base font-bold text-[#1E2B24]">Invite Family Member</h3>
+            </div>
+            {!can('invite_members') ? (
+              <p className="text-xs text-[#6A7970] bg-[#FAF7EF] p-3 rounded-xl">
+                Switch to an Admin or Parent profile to invite new family members.
+              </p>
+            ) : (
+              <>
+                <input
+                  type="text"
+                  required
+                  placeholder="Member name (e.g. Dadi)"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  className="w-full px-3.5 py-2 rounded-xl border border-[#DDD5C2] text-sm"
+                />
+                <input
+                  type="email"
+                  placeholder="Email address"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  className="w-full px-3.5 py-2 rounded-xl border border-[#DDD5C2] text-sm"
+                />
+                <select
+                  value={role}
+                  onChange={(e) => setRole(e.target.value as HouseholdRole)}
+                  className="w-full px-3 py-2 rounded-xl border border-[#DDD5C2] text-sm"
+                >
+                  <option value="Parent">Parent</option>
+                  <option value="Member">Member</option>
+                  <option value="Child">Child</option>
+                </select>
+                <button
+                  type="submit"
+                  className="w-full py-2.5 rounded-xl bg-[#236B45] text-white text-xs font-bold hover:bg-[#1C5537]"
+                >
+                  Add to {currentHousehold.name}
+                </button>
+              </>
+            )}
+          </form>
+
+          {/* Role Permissions Summary */}
+          <div className="rounded-3xl bg-white border border-[#EAE3D2] shadow-card p-5 space-y-3">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-5 w-5 text-[#236B45]" />
+              <h3 className="text-base font-bold text-[#1E2B24]">Role Permissions</h3>
+            </div>
+            <div className="space-y-2 text-xs text-[#4B5A51]">
+              <p>
+                <strong className="text-[#1E2B24]">Admin:</strong> Full household setup, roles,
+                integrations, bills, calendar &amp; AI coordination.
+              </p>
+              <p>
+                <strong className="text-[#1E2B24]">Parent:</strong> Invites, bills, events, task
+                assignment &amp; AI confirmations.
+              </p>
+              <p>
+                <strong className="text-[#1E2B24]">Member:</strong> Own events, tasks, groceries &amp;
+                festive checklists.
+              </p>
+              <p>
+                <strong className="text-[#1E2B24]">Child:</strong> Complete assigned tasks, add
+                groceries, view shared schedules.
+              </p>
+            </div>
+            <div className="pt-2 border-t border-[#EFE9D8] flex items-center gap-1.5 text-[11px] text-[#6A7970]">
+              <Users className="h-3.5 w-3.5 text-[#236B45]" />
+              Enforced server-side in AWS Lambda + DynamoDB.
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

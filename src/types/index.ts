@@ -1,0 +1,268 @@
+export type HouseholdRole = 'Admin' | 'Parent' | 'Member' | 'Child';
+
+export type ScheduleVisibility = 'full' | 'busy_only' | 'parents_only' | 'private';
+
+export type NavSection =
+  | 'home'
+  | 'calendar'
+  | 'assistant'
+  | 'inbox'
+  | 'tasks'
+  | 'groceries'
+  | 'bills'
+  | 'events'
+  | 'family'
+  | 'settings';
+
+export interface Household {
+  id: string;
+  name: string;
+  inviteCode: string;
+  timezone: string;
+  currency: string;
+  createdAt: string;
+}
+
+export interface HouseholdMember {
+  id: string;
+  householdId: string;
+  name: string;
+  displayName: string;
+  email: string;
+  role: HouseholdRole;
+  color: string;
+  avatarBg: string;
+  scheduleVisibility: ScheduleVisibility;
+  statusNote: string;
+  phone?: string;
+  whatsappVerified?: boolean;
+}
+
+export type EventCategory =
+  | 'Work'
+  | 'Class'
+  | 'Family'
+  | 'Appointment'
+  | 'Festival'
+  | 'Errand';
+
+export interface CalendarEvent {
+  id: string;
+  householdId: string;
+  title: string;
+  memberId: string;
+  assignedToId?: string | null;
+  date: string; // YYYY-MM-DD
+  startTime: string; // HH:MM
+  endTime: string; // HH:MM
+  category: EventCategory;
+  location?: string;
+  recurrence: 'none' | 'daily' | 'weekdays' | 'weekly' | 'monthly';
+  reminderMinutes: number;
+  visibility: ScheduleVisibility;
+  status: 'Confirmed' | 'Needs Driver' | 'Scheduled' | 'Planning';
+  notes?: string;
+  isRedacted?: boolean;
+}
+
+export interface HouseholdTask {
+  id: string;
+  householdId: string;
+  title: string;
+  assignedToId: string;
+  createdById: string;
+  dueDate: string; // YYYY-MM-DD
+  priority: 'High' | 'Medium' | 'Low';
+  category: string;
+  status: 'Pending' | 'Completed';
+  accepted: boolean;
+  notes?: string;
+}
+
+export interface AISuggestion {
+  id: string;
+  householdId: string;
+  title: string;
+  summary: string;
+  recommendedMemberId: string;
+  beneficiaryMemberId?: string;
+  relatedEventId?: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  status: 'pending' | 'accepted' | 'rejected';
+  reasoning: string[];
+  createdAt: string;
+}
+
+export interface GroceryItem {
+  id: string;
+  householdId: string;
+  name: string;
+  quantity: string;
+  category: 'Dairy' | 'Produce' | 'Pantry' | 'Festive' | 'Household' | 'Bakery';
+  notes?: string;
+  purchased: boolean;
+  recurring: boolean;
+  addedById: string;
+}
+
+export interface BillDocument {
+  id: string;
+  householdId: string;
+  title: string;
+  category: 'Electricity' | 'Internet' | 'Utilities' | 'Water' | 'Education' | 'Housing';
+  amount: number;
+  dueDate: string;
+  status: 'Upcoming' | 'Paid' | 'Overdue';
+  recurring: boolean;
+  s3Key: string;
+  extractionMethod: string;
+  uploadedAt?: string;
+  fileUrl?: string;
+}
+
+export interface FestiveChecklistItem {
+  id: string;
+  title: string;
+  assigneeId: string;
+  completed: boolean;
+  dueDate: string;
+}
+
+export interface FestivePlan {
+  id: string;
+  householdId: string;
+  title: string;
+  occasion: 'Diwali' | 'Lohri' | 'Christmas' | 'Eid' | 'Birthday' | 'Anniversary' | 'Family Gathering' | 'Custom';
+  date: string;
+  guests: number;
+  budget: number;
+  checklist: FestiveChecklistItem[];
+}
+
+export interface AppNotification {
+  id: string;
+  householdId: string;
+  title: string;
+  message: string;
+  type: 'ai' | 'bill' | 'task' | 'event' | 'coordination';
+  read: boolean;
+  channel: string;
+  createdAt: string;
+}
+
+export type ConnectionState = 'connected' | 'disconnected' | 'needs_attention';
+
+export interface ConnectedAccount {
+  id: string;
+  householdId: string;
+  provider: 'Gmail' | 'WhatsApp Business';
+  connectionState?: ConnectionState;
+  status: string;
+  accountLabel: string;
+  scope: string;
+  enabled: boolean;
+  lastSyncedAt?: string | null;
+  lastWebhookAt?: string | null;
+  lastError?: string | null;
+}
+
+export interface GmailConnectionStatus {
+  provider: 'Gmail';
+  oauthConfigured: boolean;
+  connectionState: ConnectionState;
+  accountEmail: string | null;
+  scope: string;
+  lastSyncedAt?: string | null;
+  lastError?: string | null;
+}
+
+export interface WhatsAppConnectionStatus {
+  provider: 'WhatsApp Business';
+  configured: boolean;
+  signatureVerificationEnabled: boolean;
+  connectionState: ConnectionState;
+  phoneNumberId: string | null;
+  verifiedMemberPhones: Array<{ memberId: string; name: string; phone: string }>;
+  lastWebhookAt?: string | null;
+  lastError?: string | null;
+}
+
+export interface ReviewQueueItem {
+  id: string;
+  householdId: string;
+  source: 'Gmail' | 'WhatsApp' | 'WhatsApp Forward';
+  sourceKey?: 'gmail' | 'whatsapp';
+  externalMessageId?: string;
+  sender: string;
+  subject: string;
+  rawMessage?: string;
+  extractedType: 'Bill' | 'Event' | 'Task';
+  eventType?: string;
+  extractedTitle: string;
+  extractedDate: string;
+  extractedTime?: string;
+  endTime?: string;
+  location?: string;
+  suggestedMemberId?: string;
+  suggestedMemberName?: string;
+  description?: string;
+  confidence?: number;
+  uncertainFields?: string[];
+  dateNote?: string;
+  timezone?: string;
+  recurrence?: string;
+  processingStatus?: 'ready' | 'unsupported_media';
+  originalReference?: {
+    message_id?: string;
+    sender?: string;
+    subject?: string;
+  };
+  extractedAmount?: number;
+  status: 'pending' | 'approved' | 'rejected' | 'reviewed' | 'dismissed';
+  createdAt?: string;
+}
+
+export interface ConflictInfo {
+  eventId: string;
+  title: string;
+  startTime: string;
+  endTime: string;
+  reason: string;
+}
+
+export interface CoordinatorActionResponse {
+  engine: 'amazon-bedrock' | 'deterministic-nlp-fallback';
+  intent: string;
+  requiresConfirmation: boolean;
+  reply: string;
+  confirmationPrompt?: string;
+  recommendedMemberId?: string;
+  recommendedMemberName?: string;
+  reasoning: string[];
+  conflictsDetected?: ConflictInfo[];
+  proposedAction?: {
+    type: 'assign_responsibility' | 'create_event' | 'create_task' | 'create_festive_plan';
+    title: string;
+    memberId?: string;
+    assignedToId?: string;
+    beneficiaryId?: string;
+    date?: string;
+    startTime?: string;
+    endTime?: string;
+    recurrence?: CalendarEvent['recurrence'];
+    category?: string;
+    priority?: HouseholdTask['priority'];
+    dueDate?: string;
+    occasion?: FestivePlan['occasion'];
+    guests?: number;
+    tasks?: Array<{
+      title: string;
+      suggestedAssigneeId: string;
+      suggestedAssigneeName: string;
+      category: string;
+    }>;
+    groceries?: string[];
+  };
+}
