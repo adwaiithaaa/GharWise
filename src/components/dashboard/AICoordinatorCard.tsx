@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowRight,
   BrainCircuit,
   CalendarClock,
   Car,
@@ -15,13 +17,16 @@ import { useGharWise } from '../../context/GharWiseContext';
 import { CoordinatorActionResponse } from '../../types';
 import { StatusBadge } from '../common/StatusBadge';
 
-export const AICoordinatorCard: React.FC = () => {
+export const AICoordinatorCard: React.FC<{
+  conflictCount?: number;
+}> = ({ conflictCount = 0 }) => {
   const {
     suggestions,
     members,
     respondToSuggestion,
     askCoordinator,
     commitCoordinatorAction,
+    setActiveNav,
     can,
   } = useGharWise();
 
@@ -32,7 +37,8 @@ export const AICoordinatorCard: React.FC = () => {
   const [liveResponse, setLiveResponse] = useState<CoordinatorActionResponse | null>(null);
   const [loading, setLoading] = useState(false);
 
-  const pendingSuggestion = suggestions.find((s) => s.status === 'pending');
+  const pendingSuggestions = suggestions.filter((s) => s.status === 'pending');
+  const pendingSuggestion = pendingSuggestions[0];
   const adultMembers = members.filter((m) => m.role !== 'Child');
   const recommendedMember = members.find(
     (m) => m.id === pendingSuggestion?.recommendedMemberId
@@ -45,6 +51,8 @@ export const AICoordinatorCard: React.FC = () => {
     try {
       const res = await askCoordinator(quickPrompt.trim());
       setLiveResponse(res);
+    } catch {
+      // Toast already surfaced by GharWiseContext
     } finally {
       setLoading(false);
     }
@@ -63,17 +71,42 @@ export const AICoordinatorCard: React.FC = () => {
               <Sparkles className="h-4.5 w-4.5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-base sm:text-lg font-bold text-[#143B26]">
-                  AI Family Coordinator
+                  AI Coordinator
                 </h2>
-                <StatusBadge label="Confirmation Required" tone="green" />
+                {pendingSuggestions.length > 0 ? (
+                  <StatusBadge
+                    label={`${pendingSuggestions.length} Pending Decision${
+                      pendingSuggestions.length > 1 ? 's' : ''
+                    }`}
+                    tone="amber"
+                    dot
+                  />
+                ) : (
+                  <StatusBadge label="Confirmation Required" tone="green" />
+                )}
+                {conflictCount > 0 && (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#FCEBE7] text-[#B2432F] border border-[#F4CBC3]">
+                    <AlertTriangle className="h-3 w-3" />
+                    {conflictCount} Conflict{conflictCount > 1 ? 's' : ''}
+                  </span>
+                )}
               </div>
               <p className="text-xs text-[#3C5C49]">
-                Reads household schedules, checks travel buffers &amp; prevents conflicts before assigning.
+                Connects household schedules, tasks, groceries &amp; bills — confirms before assigning.
               </p>
             </div>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setActiveNav('assistant')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-[#C6DFCD] text-xs font-bold text-[#1D5C3B] hover:bg-[#F2F8F4] transition-colors shrink-0"
+          >
+            Open AI Coordinator
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
         </div>
 
         {/* Active Proactive Suggestion */}

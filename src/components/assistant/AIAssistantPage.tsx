@@ -1,14 +1,19 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   BrainCircuit,
+  CalendarClock,
   Check,
   Mic,
   MicOff,
   Send,
   Sparkles,
   Volume2,
+  X,
 } from 'lucide-react';
 import { useGharWise } from '../../context/GharWiseContext';
+import { getTodayISO } from '../../data/demoData';
+import { detectConflicts, formatTime12h } from '../../services/coordinatorEngine';
 import { CoordinatorActionResponse } from '../../types';
 import { StatusBadge } from '../common/StatusBadge';
 
@@ -30,7 +35,17 @@ const EXAMPLE_QUERIES = [
 ];
 
 export const AIAssistantPage: React.FC = () => {
-  const { askCoordinator, commitCoordinatorAction, can } = useGharWise();
+  const {
+    suggestions,
+    members,
+    allHouseholdEvents,
+    allHouseholdSchedules,
+    askCoordinator,
+    commitCoordinatorAction,
+    respondToSuggestion,
+    setActiveNav,
+    can,
+  } = useGharWise();
   const [input, setInput] = useState('');
   const [listening, setListening] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -38,9 +53,48 @@ export const AIAssistantPage: React.FC = () => {
     {
       id: 'intro-1',
       role: 'assistant',
-      text: 'Hello! I am your GharWise AI Family Coordinator. Ask about household availability, schedule conflicts, recurring activities, utility bills, or festive event planning. I will always confirm before changing any household record.',
+      text: 'Hello! I am your GharWise AI Coordinator. Ask about household availability, schedule conflicts, task assignments, groceries, bills, or celebration prep into calendar events & tasks. I always require confirmation before changing any household record.',
     },
   ]);
+
+  const pendingSuggestions = useMemo(
+    () => suggestions.filter((s) => s.status === 'pending'),
+    [suggestions]
+  );
+
+  const liveConflicts = useMemo(() => {
+    const today = getTodayISO();
+    const seen = new Set<string>();
+    const results: Array<{ eventTitle: string; memberName: string; reason: string; date: string }> =
+      [];
+    for (const ev of allHouseholdEvents) {
+      if (ev.date < today) continue;
+      const found = detectConflicts(
+        allHouseholdEvents,
+        ev.memberId,
+        ev.date,
+        ev.startTime,
+        ev.endTime,
+        15,
+        ev.id,
+        allHouseholdSchedules
+      );
+      if (found.length > 0) {
+        const key = `${ev.id}:${found[0].eventId}`;
+        const reverseKey = `${found[0].eventId}:${ev.id}`;
+        if (seen.has(key) || seen.has(reverseKey)) continue;
+        seen.add(key);
+        const owner = members.find((m) => m.id === ev.memberId);
+        results.push({
+          eventTitle: ev.title,
+          memberName: owner?.name || 'Member',
+          reason: found[0].reason,
+          date: ev.date,
+        });
+      }
+    }
+    return results;
+  }, [allHouseholdEvents, allHouseholdSchedules, members]);
 
   const sendPrompt = async (promptText: string) => {
     const trimmed = promptText.trim();
@@ -65,6 +119,18 @@ export const AIAssistantPage: React.FC = () => {
         applied: false,
       };
       setTurns((prev) => [...prev, aiTurn]);
+    } catch (err) {
+      setTurns((prev) => [
+        ...prev,
+        {
+          id: `a-${Date.now()}`,
+          role: 'assistant',
+          text:
+            err instanceof Error
+              ? err.message
+              : 'Unable to reach AI Family Coordinator backend.',
+        },
+      ]);
     } finally {
       setLoading(false);
     }
@@ -118,13 +184,101 @@ export const AIAssistantPage: React.FC = () => {
     <div className="space-y-6 max-w-4xl mx-auto">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-extrabold text-[#1E2B24]">AI Family Coordinator</h1>
+          <h1 className="text-2xl font-extrabold text-[#1E2B24]">AI Coordinator</h1>
           <p className="text-xs sm:text-sm text-[#5E6E64]">
-            Natural-language scheduling, conflict detection, and structured action proposals (Amazon Bedrock ready).
+            Connects household schedules, tasks, groceries, and bills with confirmation-gated
+            recommendations.
           </p>
         </div>
-        <StatusBadge label="Confirmation-Gated Actions" tone="green" dot />
+        <div className="flex items-center gap-2">
+          {pendingSuggestions.length > 0 && (
+            <StatusBadge
+              label={`${pendingSuggestions.length} Pending Decision${
+                pendingSuggestions.length > 1 ? 's' : ''
+              }`}
+              tone="amber"
+              dot
+            />
+          )}
+          <StatusBadge label="Confirmation-Gated Coordinator" tone="green" dot />
+        </div>
       </div>
+
+      {/* Pending Coordinator Decisions & Live Conflicts Summary */}
+      {(pendingSuggestions.length > 0 || liveConflicts.length > 0) && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {pendingSuggestions.length > 0 && (
+            <section className="rounded-2xl bg-[#E7F2EA] border border-[#C6DFCD] p-4 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#143B26]">
+                  <CalendarClock className="h-4 w-4 text-[#236B45]" />
+                  Pending Coordinator Decisions ({pendingSuggestions.length})
+                </span>
+              </div>
+              {pendingSuggestions.slice(0, 2).map((sug) => {
+                const assignee = members.find((m) => m.id === sug.recommendedMemberId);
+                return (
+                  <div
+                    key={sug.id}
+                    className="rounded-xl bg-white/95 border border-[#D4E6D9] p-3 space-y-2"
+                  >
+                    <p className="text-xs font-semibold text-[#1E2B24]">{sug.summary}</p>
+                    <p className="text-[11px] text-[#5E6E64]">
+                      {sug.date} • {formatTime12h(sug.startTime)} – {formatTime12h(sug.endTime)}
+                    </p>
+                    {can('confirm_ai_suggestion') && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => respondToSuggestion(sug.id, 'accept')}
+                          className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-[#236B45] text-white text-[11px] font-bold hover:bg-[#1C5537]"
+                        >
+                          <Check className="h-3 w-3" />
+                          Assign to {assignee?.name || 'Member'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => respondToSuggestion(sug.id, 'reject')}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#FAF7EF] border border-[#DDD5C2] text-[11px] font-semibold text-[#5E6E64]"
+                        >
+                          <X className="h-3 w-3" />
+                          Dismiss
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </section>
+          )}
+
+          {liveConflicts.length > 0 && (
+            <section className="rounded-2xl bg-[#FCF3D2]/60 border border-[#EFE0A5] p-4 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#7D5706]">
+                  <AlertTriangle className="h-4 w-4 text-[#B97B0C]" />
+                  Detected Schedule Conflicts ({liveConflicts.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveNav('calendar')}
+                  className="text-[11px] font-bold text-[#236B45] hover:underline"
+                >
+                  View Calendar →
+                </button>
+              </div>
+              {liveConflicts.slice(0, 2).map((c, idx) => (
+                <div key={idx} className="rounded-xl bg-white/95 border border-[#EFE0A5] p-3">
+                  <p className="text-xs font-bold text-[#1E2B24]">
+                    {c.memberName}: {c.eventTitle} ({c.date})
+                  </p>
+                  <p className="text-[11px] text-[#7D5706] mt-0.5">{c.reason}</p>
+                </div>
+              ))}
+            </section>
+          )}
+        </div>
+      )}
 
       {/* Quick Prompt Chips */}
       <div className="flex flex-wrap gap-2">

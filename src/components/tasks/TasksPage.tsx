@@ -64,7 +64,7 @@ export const TasksPage: React.FC = () => {
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#E6F2EA] text-[#1D5C3B] text-xs font-bold hover:bg-[#D8EBE0]"
           >
             <Sparkles className="h-3.5 w-3.5" />
-            AI Allocate Task
+            Ask AI Coordinator
           </button>
           {can('create_task') && (
             <button

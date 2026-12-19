@@ -1,45 +1,179 @@
-import React, { useState } from 'react';
-import { ArrowRight, KeyRound, PlusCircle, Shield, Users } from 'lucide-react';
-import { useGharWise } from '../../context/GharWiseContext';
-import { HouseholdRole } from '../../types';
-import { GharWiseLogo, MemberAvatar, WarmHomeBannerIllustration } from '../common/Illustrations';
+import React, { useEffect, useState } from 'react';
+import {
+  ArrowRight,
+  CheckCircle2,
+  ExternalLink,
+  KeyRound,
+  Loader2,
+  Lock,
+  Mail,
+  RefreshCw,
+  Shield,
+  User,
+} from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
+import { isCognitoConfigured } from '../../config/cognito';
+import { GharWiseLogo, WarmHomeBannerIllustration } from '../common/Illustrations';
 import { StatusBadge } from '../common/StatusBadge';
 
+type AuthView = 'signin' | 'signup' | 'verify';
+
 export const AuthOnboarding: React.FC = () => {
-  const { signInDemo, createHousehold, joinHouseholdByCode, households } = useGharWise();
-  const [tab, setTab] = useState<'demo' | 'create' | 'join'>('demo');
+  const {
+    authError,
+    pendingVerificationEmail,
+    setPendingVerificationEmail,
+    clearAuthError,
+    loginWithPassword,
+    loginWithHostedUI,
+    registerAccount,
+    verifyEmailCode,
+    resendVerificationCode,
+  } = useAuth();
 
-  const [householdName, setHouseholdName] = useState('');
-  const [founderName, setFounderName] = useState('');
-  const [founderEmail, setFounderEmail] = useState('');
+  const [view, setView] = useState<AuthView>(pendingVerificationEmail ? 'verify' : 'signin');
+  const [submitting, setSubmitting] = useState(false);
+  const [resending, setResending] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
-  const [inviteCode, setInviteCode] = useState('SHARMA-2026');
-  const [joinName, setJoinName] = useState('');
-  const [joinEmail, setJoinEmail] = useState('');
-  const [joinRole, setJoinRole] = useState<HouseholdRole>('Member');
-  const [error, setError] = useState('');
+  // Sign-in form
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
 
-  const handleCreate = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!householdName.trim() || !founderName.trim()) {
-      setError('Please enter both a household name and your name.');
-      return;
+  // Sign-up form
+  const [fullName, setFullName] = useState('');
+  const [signupEmail, setSignupEmail] = useState('');
+  const [signupPassword, setSignupPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+
+  // Verification form
+  const [verifyEmail, setVerifyEmail] = useState(pendingVerificationEmail || '');
+  const [verificationCode, setVerificationCode] = useState('');
+
+  useEffect(() => {
+    if (pendingVerificationEmail) {
+      setVerifyEmail(pendingVerificationEmail);
+      setView('verify');
     }
-    setError('');
-    createHousehold(householdName, founderName, founderEmail);
+  }, [pendingVerificationEmail]);
+
+  const switchView = (next: AuthView) => {
+    setView(next);
+    setLocalError(null);
+    setNotice(null);
+    clearAuthError();
   };
 
-  const handleJoin = (e: React.FormEvent) => {
+  const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inviteCode.trim() || !joinName.trim()) {
-      setError('Please provide an invitation code and your name.');
+    setLocalError(null);
+    setNotice(null);
+    if (!loginEmail.trim() || !loginPassword) {
+      setLocalError('Please enter your email address and password.');
       return;
     }
-    const res = joinHouseholdByCode(inviteCode, joinName, joinEmail, joinRole);
-    if (!res.ok) {
-      setError(res.error || 'Could not join household.');
+    setSubmitting(true);
+    try {
+      const res = await loginWithPassword(loginEmail, loginPassword);
+      if (res.requiresVerification) {
+        setVerifyEmail(loginEmail.trim().toLowerCase());
+        setView('verify');
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
+
+  const handleSignUp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLocalError(null);
+    setNotice(null);
+    if (!fullName.trim() || !signupEmail.trim() || !signupPassword) {
+      setLocalError('Please fill in your name, email address, and password.');
+      return;
+    }
+    if (signupPassword !== confirmPassword) {
+      setLocalError('Passwords do not match.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await registerAccount({
+        name: fullName,
+        email: signupEmail,
+        password: signupPassword,
+      });
+      if (res.ok && res.requiresVerification) {
+        const normalizedEmail = signupEmail.trim().toLowerCase();
+        setVerifyEmail(normalizedEmail);
+        setNotice(`Verification code sent to ${normalizedEmail}. Enter it below to activate your account.`);
+        setView('verify');
+      } else if (res.ok) {
+        setNotice('Account created! You can now sign in.');
+        setLoginEmail(signupEmail.trim().toLowerCase());
+        setView('signin');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleVerify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLocalError(null);
+    setNotice(null);
+    if (!verifyEmail.trim() || !verificationCode.trim()) {
+      setLocalError('Please enter both your email address and verification code.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await verifyEmailCode({
+        email: verifyEmail,
+        code: verificationCode,
+      });
+      if (res.ok) {
+        setLoginEmail(verifyEmail.trim().toLowerCase());
+        setVerificationCode('');
+        setNotice('Email verified! Sign in with your email and password.');
+        setView('signin');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleResendCode = async () => {
+    setLocalError(null);
+    setNotice(null);
+    if (!verifyEmail.trim()) {
+      setLocalError('Enter your email address first to resend the verification code.');
+      return;
+    }
+    setResending(true);
+    try {
+      const res = await resendVerificationCode(verifyEmail);
+      if (res.ok) {
+        setNotice(`A fresh verification code was sent to ${verifyEmail.trim().toLowerCase()}.`);
+      }
+    } finally {
+      setResending(false);
+    }
+  };
+
+  const handleHostedSignIn = async () => {
+    setLocalError(null);
+    setNotice(null);
+    setSubmitting(true);
+    try {
+      await loginWithHostedUI();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const displayedError = localError || authError;
 
   return (
     <div className="min-h-screen bg-[#FAF7EF] flex flex-col justify-center py-10 px-4 sm:px-6 lg:px-8">
@@ -48,25 +182,32 @@ export const AuthOnboarding: React.FC = () => {
         <div className="lg:col-span-6 space-y-6">
           <GharWiseLogo />
           <div className="space-y-3">
-            <StatusBadge label="Amazon Cognito Ready • Demo Mode Active" tone="amber" dot />
+            <StatusBadge
+              label={
+                isCognitoConfigured
+                  ? 'Amazon Cognito Protected • PKCE Enabled'
+                  : 'Cognito Configuration Required'
+              }
+              tone={isCognitoConfigured ? 'green' : 'amber'}
+              dot
+            />
             <h1 className="text-3xl sm:text-4xl font-extrabold text-[#1E2B24] tracking-tight leading-tight">
               An intelligent family coordinator for calmer, happier homes.
             </h1>
             <p className="text-sm sm:text-base text-[#54645B] leading-relaxed">
-              Bring together everyone&apos;s schedules, errands, groceries, bills, and festive plans
-              inside one private household workspace. Let GharWise spot conflicts and suggest who
-              can help — always asking for confirmation first.
+              Sign in to access your household&apos;s schedules, errands, groceries, bills, and
+              AI Family Coordinator. Every session is authenticated through Amazon Cognito.
             </p>
           </div>
 
           <div className="rounded-2xl bg-[#E8F3EC] border border-[#CBE2D3] p-5 flex items-center justify-between gap-4">
             <div className="space-y-1.5">
               <p className="text-xs font-bold uppercase tracking-wider text-[#236B45]">
-                Isolated Household Workspaces
+                Verified Household Security
               </p>
               <p className="text-xs text-[#395344] leading-relaxed">
-                Each family has isolated DynamoDB-partitioned records, role-based permissions
-                (Admin, Parent, Member, Child), and personal schedule privacy controls.
+                Protected by Amazon Cognito User Pools with Authorization Code Grant (PKCE) and
+                email verification.
               </p>
             </div>
             <WarmHomeBannerIllustration />
@@ -77,222 +218,286 @@ export const AuthOnboarding: React.FC = () => {
         <div className="lg:col-span-6 bg-[#FDFCF9] rounded-3xl border border-[#E5DEC9] shadow-soft p-6 sm:p-8">
           <div className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-[#F3EDE0] mb-6">
             <button
-              onClick={() => {
-                setTab('demo');
-                setError('');
-              }}
+              type="button"
+              onClick={() => switchView('signin')}
               className={`py-2 px-3 rounded-xl text-xs font-bold transition-all ${
-                tab === 'demo' ? 'bg-white text-[#236B45] shadow-sm' : 'text-[#5D6C63]'
+                view === 'signin' ? 'bg-white text-[#236B45] shadow-sm' : 'text-[#5D6C63]'
               }`}
             >
-              Sign In (Demo)
+              Sign In
             </button>
             <button
-              onClick={() => {
-                setTab('create');
-                setError('');
-              }}
+              type="button"
+              onClick={() => switchView('signup')}
               className={`py-2 px-3 rounded-xl text-xs font-bold transition-all ${
-                tab === 'create' ? 'bg-white text-[#236B45] shadow-sm' : 'text-[#5D6C63]'
+                view === 'signup' ? 'bg-white text-[#236B45] shadow-sm' : 'text-[#5D6C63]'
               }`}
             >
-              Create Home
+              Create Account
             </button>
             <button
-              onClick={() => {
-                setTab('join');
-                setError('');
-              }}
+              type="button"
+              onClick={() => switchView('verify')}
               className={`py-2 px-3 rounded-xl text-xs font-bold transition-all ${
-                tab === 'join' ? 'bg-white text-[#236B45] shadow-sm' : 'text-[#5D6C63]'
+                view === 'verify' ? 'bg-white text-[#236B45] shadow-sm' : 'text-[#5D6C63]'
               }`}
             >
-              Join via Code
+              Verify Email
             </button>
           </div>
 
-          {error && (
+          {displayedError && (
             <div className="mb-4 px-4 py-2.5 rounded-xl bg-[#FCEBE7] border border-[#F4CBC3] text-xs font-semibold text-[#B2432F]">
-              {error}
+              {displayedError}
             </div>
           )}
 
-          {tab === 'demo' && (
+          {notice && (
+            <div className="mb-4 px-4 py-2.5 rounded-xl bg-[#E6F2EA] border border-[#C6DFCD] text-xs font-semibold text-[#1D5C3B] flex items-start gap-2">
+              <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>{notice}</span>
+            </div>
+          )}
+
+          {view === 'signin' && (
             <div className="space-y-4">
               <div>
-                <h2 className="text-lg font-bold text-[#1E2B24]">Choose a household profile</h2>
+                <h2 className="text-lg font-bold text-[#1E2B24]">Sign in to GharWise</h2>
                 <p className="text-xs text-[#6A7970] mt-0.5">
-                  Explore how role permissions and AI coordination adapt for each family member.
+                  Use your verified email and password, or continue via Cognito Hosted UI.
                 </p>
               </div>
 
-              <div className="space-y-2.5">
-                {[
-                  { id: 'mem-adwaitha', name: 'Adwaitha (Mom)', role: 'Admin • Sharma Family', bg: '#EFEAF8', color: '#7C6BA8' },
-                  { id: 'mem-rohan', name: 'Rohan (Dad)', role: 'Parent • Sharma Family', bg: '#E6F2EA', color: '#236B45' },
-                  { id: 'mem-aarav', name: 'Aarav', role: 'Child • Sharma Family', bg: '#E3EFF9', color: '#4A8BB8' },
-                  { id: 'mem-meera', name: 'Meera Patel', role: 'Admin • Patel Residence (Isolated)', bg: '#E6F2EA', color: '#236B45' },
-                ].map((p) => (
-                  <button
-                    key={p.id}
-                    onClick={() => signInDemo(p.id)}
-                    className="w-full flex items-center justify-between p-3.5 rounded-2xl border border-[#EAE3D2] bg-white hover:border-[#236B45] hover:bg-[#F5FAF7] transition-all text-left group"
-                  >
-                    <div className="flex items-center gap-3">
-                      <MemberAvatar member={{ name: p.name, avatarBg: p.bg, color: p.color }} />
-                      <div>
-                        <p className="text-sm font-bold text-[#1E2B24]">{p.name}</p>
-                        <p className="text-xs text-[#6A7970]">{p.role}</p>
-                      </div>
-                    </div>
-                    <ArrowRight className="h-4 w-4 text-[#6A7970] group-hover:text-[#236B45] group-hover:translate-x-0.5 transition-transform" />
-                  </button>
-                ))}
+              <form onSubmit={handleSignIn} className="space-y-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-[#415047] mb-1">
+                    Email Address
+                  </label>
+                  <div className="relative">
+                    <Mail className="h-4 w-4 text-[#78877D] absolute left-3.5 top-3" />
+                    <input
+                      type="email"
+                      autoComplete="email"
+                      required
+                      placeholder="you@example.com"
+                      value={loginEmail}
+                      onChange={(e) => setLoginEmail(e.target.value)}
+                      className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-[#DDD5C2] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#236B45]/25 focus:border-[#236B45]"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-[#415047] mb-1">
+                    Password
+                  </label>
+                  <div className="relative">
+                    <Lock className="h-4 w-4 text-[#78877D] absolute left-3.5 top-3" />
+                    <input
+                      type="password"
+                      autoComplete="current-password"
+                      required
+                      placeholder="Enter your password"
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                      className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-[#DDD5C2] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#236B45]/25 focus:border-[#236B45]"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={submitting || !isCognitoConfigured}
+                  className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#236B45] text-white text-sm font-bold hover:bg-[#1C5537] disabled:opacity-50 transition-colors"
+                >
+                  {submitting ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <ArrowRight className="h-4 w-4" />
+                  )}
+                  {submitting ? 'Signing in...' : 'Sign In'}
+                </button>
+              </form>
+
+              <div className="relative py-1">
+                <div className="absolute inset-0 flex items-center">
+                  <div className="w-full border-t border-[#EFE9D8]" />
+                </div>
+                <div className="relative flex justify-center text-[11px]">
+                  <span className="bg-[#FDFCF9] px-2.5 text-[#78877D] font-medium">
+                    or OAuth 2.0 PKCE
+                  </span>
+                </div>
               </div>
+
+              <button
+                type="button"
+                disabled={submitting || !isCognitoConfigured}
+                onClick={handleHostedSignIn}
+                className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-white border border-[#D8CEB8] text-[#1E2B24] text-xs font-bold hover:bg-[#FAF7EF] disabled:opacity-50 transition-colors"
+              >
+                <ExternalLink className="h-4 w-4 text-[#236B45]" />
+                Continue with Cognito Hosted UI
+              </button>
             </div>
           )}
 
-          {tab === 'create' && (
-            <form onSubmit={handleCreate} className="space-y-4">
+          {view === 'signup' && (
+            <form onSubmit={handleSignUp} className="space-y-3.5">
               <div>
-                <h2 className="text-lg font-bold text-[#1E2B24]">Create a new household</h2>
+                <h2 className="text-lg font-bold text-[#1E2B24]">Create your GharWise account</h2>
                 <p className="text-xs text-[#6A7970] mt-0.5">
-                  You will be the household Admin and receive an invite code for your family.
+                  We&apos;ll send a verification code to confirm your email address.
                 </p>
               </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#415047] mb-1">Full Name</label>
+                <div className="relative">
+                  <User className="h-4 w-4 text-[#78877D] absolute left-3.5 top-3" />
+                  <input
+                    type="text"
+                    autoComplete="name"
+                    required
+                    placeholder="e.g. Adwaitha Sharma"
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-[#DDD5C2] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#236B45]/25 focus:border-[#236B45]"
+                  />
+                </div>
+              </div>
+
               <div>
                 <label className="block text-xs font-semibold text-[#415047] mb-1">
-                  Household Name
+                  Email Address
                 </label>
-                <input
-                  type="text"
-                  placeholder="e.g. Verma Family Home"
-                  value={householdName}
-                  onChange={(e) => setHouseholdName(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#DDD5C2] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#236B45]/25 focus:border-[#236B45]"
-                />
+                <div className="relative">
+                  <Mail className="h-4 w-4 text-[#78877D] absolute left-3.5 top-3" />
+                  <input
+                    type="email"
+                    autoComplete="email"
+                    required
+                    placeholder="you@example.com"
+                    value={signupEmail}
+                    onChange={(e) => setSignupEmail(e.target.value)}
+                    className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-[#DDD5C2] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#236B45]/25 focus:border-[#236B45]"
+                  />
+                </div>
               </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#415047] mb-1">
+                    Password
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    placeholder="Min 8 chars, mixed"
+                    value={signupPassword}
+                    onChange={(e) => setSignupPassword(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#DDD5C2] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#236B45]/25 focus:border-[#236B45]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#415047] mb-1">
+                    Confirm Password
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    placeholder="Repeat password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#DDD5C2] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#236B45]/25 focus:border-[#236B45]"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={submitting || !isCognitoConfigured}
+                className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#236B45] text-white text-sm font-bold hover:bg-[#1C5537] disabled:opacity-50 transition-colors"
+              >
+                {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
+                {submitting ? 'Creating Account...' : 'Create Account'}
+              </button>
+            </form>
+          )}
+
+          {view === 'verify' && (
+            <form onSubmit={handleVerify} className="space-y-3.5">
               <div>
-                <label className="block text-xs font-semibold text-[#415047] mb-1">
-                  Your Name
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. Priya Verma"
-                  value={founderName}
-                  onChange={(e) => setFounderName(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#DDD5C2] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#236B45]/25 focus:border-[#236B45]"
-                />
+                <h2 className="text-lg font-bold text-[#1E2B24]">Verify your email</h2>
+                <p className="text-xs text-[#6A7970] mt-0.5">
+                  Enter the confirmation code sent by Amazon Cognito to your email address.
+                </p>
               </div>
+
               <div>
                 <label className="block text-xs font-semibold text-[#415047] mb-1">
                   Email Address
                 </label>
                 <input
                   type="email"
-                  placeholder="priya@example.com"
-                  value={founderEmail}
-                  onChange={(e) => setFounderEmail(e.target.value)}
+                  required
+                  placeholder="you@example.com"
+                  value={verifyEmail}
+                  onChange={(e) => {
+                    setVerifyEmail(e.target.value);
+                    setPendingVerificationEmail(e.target.value);
+                  }}
                   className="w-full px-3.5 py-2.5 rounded-xl border border-[#DDD5C2] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#236B45]/25 focus:border-[#236B45]"
                 />
               </div>
-              <button
-                type="submit"
-                className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#236B45] text-white text-sm font-bold hover:bg-[#1C5537] transition-colors"
-              >
-                <PlusCircle className="h-4 w-4" />
-                Create Household Workspace
-              </button>
-            </form>
-          )}
 
-          {tab === 'join' && (
-            <form onSubmit={handleJoin} className="space-y-4">
-              <div>
-                <h2 className="text-lg font-bold text-[#1E2B24]">Join an existing household</h2>
-                <p className="text-xs text-[#6A7970] mt-0.5">
-                  Try demo codes:{' '}
-                  {households.map((h) => (
-                    <button
-                      type="button"
-                      key={h.id}
-                      onClick={() => setInviteCode(h.inviteCode)}
-                      className="font-mono font-bold text-[#236B45] underline mr-2"
-                    >
-                      {h.inviteCode}
-                    </button>
-                  ))}
-                </p>
-              </div>
               <div>
                 <label className="block text-xs font-semibold text-[#415047] mb-1">
-                  Invitation Code
+                  Verification Code
                 </label>
                 <div className="relative">
                   <KeyRound className="h-4 w-4 text-[#78877D] absolute left-3.5 top-3" />
                   <input
                     type="text"
-                    value={inviteCode}
-                    onChange={(e) => setInviteCode(e.target.value)}
-                    className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-[#DDD5C2] bg-white text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-[#236B45]/25 focus:border-[#236B45]"
+                    inputMode="numeric"
+                    required
+                    placeholder="6-digit code"
+                    value={verificationCode}
+                    onChange={(e) => setVerificationCode(e.target.value)}
+                    className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-[#DDD5C2] bg-white text-sm font-mono tracking-widest focus:outline-none focus:ring-2 focus:ring-[#236B45]/25 focus:border-[#236B45]"
                   />
                 </div>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-[#415047] mb-1">
-                    Your Name
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="e.g. Dadi"
-                    value={joinName}
-                    onChange={(e) => setJoinName(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#DDD5C2] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#236B45]/25 focus:border-[#236B45]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-[#415047] mb-1">
-                    Household Role
-                  </label>
-                  <select
-                    value={joinRole}
-                    onChange={(e) => setJoinRole(e.target.value as HouseholdRole)}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#DDD5C2] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#236B45]/25 focus:border-[#236B45]"
-                  >
-                    <option value="Parent">Parent</option>
-                    <option value="Member">Member</option>
-                    <option value="Child">Child</option>
-                  </select>
-                </div>
+
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <button
+                  type="submit"
+                  disabled={submitting || !isCognitoConfigured}
+                  className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#236B45] text-white text-sm font-bold hover:bg-[#1C5537] disabled:opacity-50 transition-colors"
+                >
+                  {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
+                  {submitting ? 'Verifying...' : 'Verify Email'}
+                </button>
+                <button
+                  type="button"
+                  disabled={resending || !isCognitoConfigured}
+                  onClick={handleResendCode}
+                  className="inline-flex items-center justify-center gap-1.5 py-2.5 px-4 rounded-xl border border-[#DDD5C2] bg-white text-xs font-bold text-[#2F3E35] hover:bg-[#FAF7EF] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${resending ? 'animate-spin' : ''}`} />
+                  Resend Code
+                </button>
               </div>
-              <div>
-                <label className="block text-xs font-semibold text-[#415047] mb-1">
-                  Email (optional)
-                </label>
-                <input
-                  type="email"
-                  placeholder="member@family.com"
-                  value={joinEmail}
-                  onChange={(e) => setJoinEmail(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#DDD5C2] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#236B45]/25 focus:border-[#236B45]"
-                />
-              </div>
-              <button
-                type="submit"
-                className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#236B45] text-white text-sm font-bold hover:bg-[#1C5537] transition-colors"
-              >
-                <Users className="h-4 w-4" />
-                Join Household
-              </button>
             </form>
           )}
 
           <div className="mt-6 pt-4 border-t border-[#EFE9D8] flex items-center gap-2 text-[11px] text-[#6A7970]">
             <Shield className="h-3.5 w-3.5 text-[#236B45] shrink-0" />
             <span>
-              Cognito User Pool auth is configured via environment variables; local sessions run in
-              isolated demo mode.
+              Authenticated with AWS Cognito (ap-south-1). Tokens are managed securely by AWS Amplify
+              and never displayed in the interface.
             </span>
           </div>
         </div>

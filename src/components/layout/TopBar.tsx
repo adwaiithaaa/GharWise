@@ -30,6 +30,8 @@ export const TopBar: React.FC<TopBarProps> = ({
     households,
     switchHousehold,
     currentUser,
+    authUser,
+    isApiMode,
     members,
     switchMember,
     unreadCount,
@@ -40,6 +42,9 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   const [hhDropdownOpen, setHhDropdownOpen] = useState(false);
   const [userDropdownOpen, setUserDropdownOpen] = useState(false);
+
+  const displayName = authUser?.name || currentUser?.name || 'Member';
+  const displayEmail = authUser?.email || currentUser?.email || '';
 
   return (
     <header className="sticky top-0 z-30 bg-[#FAF7EF]/95 backdrop-blur-md border-b border-[#EAE3D2] px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
@@ -126,10 +131,11 @@ export const TopBar: React.FC<TopBarProps> = ({
       <div className="flex items-center gap-2.5">
         <button
           onClick={() => setActiveNav('assistant')}
-          className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#E6F2EA] text-[#1D5C3B] text-xs font-semibold hover:bg-[#D8EBE0] transition-colors"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#236B45] text-white text-xs font-bold hover:bg-[#1C5537] shadow-sm transition-colors"
         >
           <Sparkles className="h-3.5 w-3.5" />
-          Ask Coordinator
+          <span className="hidden sm:inline">AI Coordinator</span>
+          <span className="sm:hidden">Coordinator</span>
         </button>
 
         {/* Notifications */}
@@ -146,7 +152,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           )}
         </button>
 
-        {/* Profile / Role Switcher */}
+        {/* Profile / Cognito Identity & Household Role Switcher */}
         <div className="relative">
           <button
             onClick={() => {
@@ -155,51 +161,71 @@ export const TopBar: React.FC<TopBarProps> = ({
             }}
             className="flex items-center gap-2 pl-1.5 pr-3 py-1 rounded-full bg-white border border-[#E5DEC9] hover:border-[#236B45]/40 transition-colors"
           >
-            <MemberAvatar member={currentUser} size="sm" />
+            <MemberAvatar
+              member={{
+                name: displayName,
+                displayName,
+                avatarBg: currentUser?.avatarBg,
+                color: currentUser?.color,
+              }}
+              size="sm"
+            />
             <div className="hidden sm:block text-left leading-tight">
-              <span className="block text-xs font-bold text-[#1E2B24]">{currentUser?.name}</span>
-              <span className="block text-[10px] text-[#6A7970]">{currentUser?.role}</span>
+              <span className="block text-xs font-bold text-[#1E2B24] max-w-[140px] truncate">
+                {displayName}
+              </span>
+              <span className="block text-[10px] text-[#6A7970] max-w-[160px] truncate">
+                {displayEmail || currentUser?.role}
+              </span>
             </div>
             <ChevronDown className="h-3.5 w-3.5 text-[#6A7970]" />
           </button>
 
           {userDropdownOpen && (
             <div className="absolute right-0 mt-2 w-72 rounded-2xl bg-white border border-[#E5DEC9] shadow-xl py-2 z-40">
-              <div className="px-4 py-2 border-b border-[#EFE9D8]">
-                <p className="text-xs font-bold text-[#1E2B24]">{currentUser?.displayName}</p>
-                <p className="text-[11px] text-[#6A7970]">{currentUser?.email}</p>
+              <div className="px-4 py-2.5 border-b border-[#EFE9D8]">
+                <p className="text-xs font-bold text-[#1E2B24] truncate">{displayName}</p>
+                {displayEmail && (
+                  <p className="text-[11px] text-[#6A7970] truncate">{displayEmail}</p>
+                )}
                 <div className="mt-1.5 flex items-center gap-1.5">
                   <ShieldCheck className="h-3.5 w-3.5 text-[#236B45]" />
                   <span className="text-[11px] font-semibold text-[#236B45]">
-                    Role: {currentUser?.role}
+                    {isApiMode
+                      ? `Cognito Signed In • Role: ${currentUser?.role}`
+                      : `Cognito Signed In • Demo Role: ${currentUser?.role}`}
                   </span>
                 </div>
               </div>
 
-              <div className="px-4 pt-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-[#6A7970]">
-                Preview as Family Member
-              </div>
-              {members.map((m) => (
-                <button
-                  key={m.id}
-                  onClick={() => {
-                    switchMember(m.id);
-                    setUserDropdownOpen(false);
-                  }}
-                  className={`w-full px-4 py-2 text-left text-xs flex items-center justify-between hover:bg-[#FAF7EF] ${
-                    m.id === currentUser?.id ? 'bg-[#E6F2EA]/60 font-semibold' : ''
-                  }`}
-                >
-                  <span className="flex items-center gap-2">
-                    <MemberAvatar member={m} size="sm" />
-                    <span>
-                      <span className="block font-semibold text-[#1E2B24]">{m.displayName}</span>
-                      <span className="block text-[10px] text-[#6A7970]">{m.role}</span>
-                    </span>
-                  </span>
-                  {m.id === currentUser?.id && <UserCheck className="h-3.5 w-3.5 text-[#236B45]" />}
-                </button>
-              ))}
+              {!isApiMode && (
+                <>
+                  <div className="px-4 pt-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-[#6A7970]">
+                    Demo Household View As
+                  </div>
+                  {members.map((m) => (
+                    <button
+                      key={m.id}
+                      onClick={() => {
+                        switchMember(m.id);
+                        setUserDropdownOpen(false);
+                      }}
+                      className={`w-full px-4 py-2 text-left text-xs flex items-center justify-between hover:bg-[#FAF7EF] ${
+                        m.id === currentUser?.id ? 'bg-[#E6F2EA]/60 font-semibold' : ''
+                      }`}
+                    >
+                      <span className="flex items-center gap-2">
+                        <MemberAvatar member={m} size="sm" />
+                        <span>
+                          <span className="block font-semibold text-[#1E2B24]">{m.displayName}</span>
+                          <span className="block text-[10px] text-[#6A7970]">{m.role}</span>
+                        </span>
+                      </span>
+                      {m.id === currentUser?.id && <UserCheck className="h-3.5 w-3.5 text-[#236B45]" />}
+                    </button>
+                  ))}
+                </>
+              )}
 
               <div className="border-t border-[#EFE9D8] mt-1.5 pt-1.5 px-2">
                 <button
@@ -210,7 +236,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                   className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold text-[#B2432F] hover:bg-[#FCEBE7]"
                 >
                   <LogOut className="h-3.5 w-3.5" />
-                  Sign out / Switch Account Screen
+                  Sign Out
                 </button>
               </div>
             </div>

@@ -20,6 +20,7 @@ ROLE_PERMISSIONS: Dict[str, set] = {
         "use_ai_coordinator",
         "confirm_ai_suggestion",
         "view_parent_only_events",
+        "manage_own_schedule",
     },
     "Parent": {
         "invite_members",
@@ -35,6 +36,7 @@ ROLE_PERMISSIONS: Dict[str, set] = {
         "use_ai_coordinator",
         "confirm_ai_suggestion",
         "view_parent_only_events",
+        "manage_own_schedule",
     },
     "Member": {
         "create_event",
@@ -44,11 +46,13 @@ ROLE_PERMISSIONS: Dict[str, set] = {
         "manage_festivals",
         "use_ai_coordinator",
         "confirm_ai_suggestion",
+        "manage_own_schedule",
     },
     "Child": {
         "complete_task",
         "manage_groceries",
         "use_ai_coordinator",
+        "manage_own_schedule",
     },
 }
 
@@ -64,12 +68,29 @@ def has_permission(role: str, permission: str) -> bool:
 
 
 def require_household_member(
-    members: List[Dict[str, Any]], user_id: str, household_id: str
+    members: List[Dict[str, Any]],
+    user_id: str,
+    household_id: str,
+    aws_mode: bool = False,
 ) -> Dict[str, Any]:
-    """Verify the requesting user belongs to the target household."""
+    """
+    Verify the requesting user belongs to the target household.
+    In AWS mode, strictly matches authenticated Cognito `sub` (`cognitoSub`) and never accepts
+    internal/demo member IDs as an auth proof.
+    """
+    if not user_id:
+        raise PermissionError(
+            "Access denied: missing authenticated user identity.", status_code=401
+        )
     for member in members:
-        if member["id"] == user_id and member["householdId"] == household_id:
-            return member
+        if member.get("householdId") != household_id:
+            continue
+        if aws_mode:
+            if member.get("cognitoSub") == user_id:
+                return member
+        else:
+            if member.get("cognitoSub") == user_id or member.get("id") == user_id:
+                return member
     raise PermissionError(
         "Access denied: user does not belong to this household.", status_code=403
     )
@@ -111,3 +132,37 @@ def filter_event_for_viewer(
         return redacted
 
     return event
+
+
+def filter_schedule_for_viewer(
+    schedule: Dict[str, Any], viewer: Dict[str, Any], members_by_id: Dict[str, Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """
+    Enforce personal schedule visibility while sharing coordination availability
+    with authorized household members.
+    """
+    owner_id = schedule.get("memberId")
+    owner = members_by_id.get(owner_id, {})
+    is_owner = owner_id == viewer.get("id")
+    is_parent_or_admin = viewer.get("role") in ("Admin", "Parent")
+    visibility = schedule.get("visibility") or owner.get("scheduleVisibility") or "full"
+
+    if is_owner:
+        return schedule
+
+    if visibility == "private":
+        return None
+
+    if visibility == "parents_only" and not is_parent_or_admin:
+        return None
+
+    status_label = "Available" if schedule.get("entryType") == "available" else "Busy"
+
+    if visibility == "busy_only":
+        redacted = dict(schedule)
+        redacted["title"] = f"{owner.get('name', 'Member')} — {status_label}"
+        redacted["notes"] = "Details hidden by member privacy preference"
+        redacted["isRedacted"] = True
+        return redacted
+
+    return schedule

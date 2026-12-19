@@ -2,7 +2,7 @@ AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
   GharWise — AI-Powered Family & Household Management Platform
-  Serverless AWS architecture: Cognito, API Gateway, Lambda (Python), DynamoDB, S3, Bedrock, Textract, EventBridge, SNS.
+  Serverless AWS architecture: Cognito, API Gateway, Lambda (Python), DynamoDB, S3, Bedrock, EventBridge, SNS.
 
 Parameters:
   BedrockModelId:
@@ -123,8 +123,6 @@ Resources:
             - Effect: Allow
               Action:
                 - bedrock:InvokeModel
-                - textract:AnalyzeExpense
-                - textract:DetectDocumentText
                 - events:PutEvents
               Resource: '*'
       Events:

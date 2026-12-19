@@ -1,31 +1,70 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { createInitialDemoState, DemoStoreState, getTodayISO } from '../data/demoData';
+import { AuthenticatedCognitoUser, useAuth } from './AuthContext';
 import {
   AISuggestion,
   AppNotification,
   BillDocument,
   CalendarEvent,
   ConnectedAccount,
+  ConflictInfo,
   CoordinatorActionResponse,
   FestivePlan,
   GmailConnectionStatus,
   GroceryItem,
   Household,
+  HouseholdAvailabilityOverview,
   HouseholdMember,
   HouseholdRole,
   HouseholdTask,
   NavSection,
+  PersonalScheduleEntry,
   ReviewQueueItem,
   ScheduleVisibility,
   WhatsAppConnectionStatus,
 } from '../types';
-import { filterVisibleEvents, hasPermission, Permission } from '../services/permissions';
+import {
+  filterVisibleEvents,
+  filterVisibleSchedules,
+  hasPermission,
+  Permission,
+} from '../services/permissions';
 import {
   addDaysISO,
+  buildHouseholdAvailabilityOverview,
   detectConflicts,
   extractBillLocally,
   runDeterministicCoordinator,
 } from '../services/coordinatorEngine';
+import {
+  ApiError,
+  checkHealth,
+  confirmSuggestionApi,
+  coordinateApi,
+  createEventApi,
+  createGroceryApi,
+  createHouseholdApi,
+  createScheduleApi,
+  createTaskApi,
+  deleteBillApi,
+  deleteGroceryApi,
+  deleteScheduleApi,
+  fetchAvailabilityOverviewApi,
+  fetchMemberships,
+  fetchWorkspace,
+  getApiConfig,
+  getBillDownloadUrlApi,
+  getBillUploadUrlApi,
+  GroceryPayload,
+  joinHouseholdApi,
+  PersonalSchedulePayload,
+  processBillDocumentApi,
+  updateBillApi,
+  updateGroceryApi,
+  updateScheduleApi,
+  uploadFileToS3PresignedUrl,
+  WorkspaceResponse,
+} from '../services/api';
 
 interface ToastMessage {
   id: string;
@@ -33,11 +72,60 @@ interface ToastMessage {
   tone: 'success' | 'info' | 'warning';
 }
 
+function createEmptyApiState(): DemoStoreState {
+  return {
+    households: [],
+    members: [],
+    events: [],
+    tasks: [],
+    suggestions: [],
+    groceries: [],
+    bills: [],
+    festivePlans: [],
+    notifications: [],
+    integrations: [],
+    reviewQueue: [],
+    personalSchedules: [],
+  };
+}
+
+const FALLBACK_HOUSEHOLD: Household = {
+  id: '',
+  name: 'No Household Selected',
+  inviteCode: '',
+  timezone: 'Asia/Kolkata',
+  currency: 'INR',
+  createdAt: '',
+};
+
+const FALLBACK_MEMBER: HouseholdMember = {
+  id: '',
+  householdId: '',
+  name: 'Member',
+  displayName: 'Member',
+  email: '',
+  role: 'Member',
+  color: '#236B45',
+  avatarBg: '#E6F2EA',
+  scheduleVisibility: 'full',
+  statusNote: '',
+};
+
 interface GharWiseContextValue {
-  // Auth & Navigation
+  // Auth & API Mode State
   isAuthenticated: boolean;
+  isApiMode: boolean;
+  authUser: AuthenticatedCognitoUser | null;
+  workspaceLoading: boolean;
+  workspaceError: string | null;
+  needsHouseholdSetup: boolean;
+  memberships: HouseholdMember[];
+  retryWorkspaceLoad: () => Promise<void>;
   activeNav: NavSection;
   setActiveNav: (nav: NavSection) => void;
+  calendarSection: 'household' | 'my-schedule';
+  setCalendarSection: (section: 'household' | 'my-schedule') => void;
+  openMySchedule: () => void;
   backendMode: 'local-demo' | 'python-api-demo' | 'aws-connected';
   currentUser: HouseholdMember;
   currentHousehold: Household;
@@ -46,6 +134,9 @@ interface GharWiseContextValue {
   members: HouseholdMember[];
   visibleEvents: CalendarEvent[];
   allHouseholdEvents: CalendarEvent[];
+  allHouseholdSchedules: PersonalScheduleEntry[];
+  visiblePersonalSchedules: PersonalScheduleEntry[];
+  myPersonalSchedules: PersonalScheduleEntry[];
   tasks: HouseholdTask[];
   suggestions: AISuggestion[];
   groceries: GroceryItem[];
@@ -61,11 +152,20 @@ interface GharWiseContextValue {
 
   // Auth & Household lifecycle
   signInDemo: (memberId?: string) => void;
-  signOut: () => void;
+  signOut: () => Promise<void>;
   switchMember: (memberId: string) => void;
   switchHousehold: (householdId: string) => void;
-  createHousehold: (householdName: string, founderName: string, email: string) => void;
-  joinHouseholdByCode: (inviteCode: string, memberName: string, email: string, role: HouseholdRole) => { ok: boolean; error?: string };
+  createHousehold: (
+    householdName: string,
+    founderName: string,
+    email: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  joinHouseholdByCode: (
+    inviteCode: string,
+    memberName: string,
+    email: string,
+    role: HouseholdRole
+  ) => Promise<{ ok: boolean; error?: string }>;
 
   // Family & Privacy
   inviteMember: (name: string, email: string, role: HouseholdRole) => void;
@@ -73,29 +173,69 @@ interface GharWiseContextValue {
   updateMemberVisibility: (memberId: string, visibility: ScheduleVisibility) => void;
 
   // AI Coordinator & Suggestions
-  respondToSuggestion: (suggestionId: string, decision: 'accept' | 'modify' | 'reject', overrideMemberId?: string) => void;
+  respondToSuggestion: (
+    suggestionId: string,
+    decision: 'accept' | 'modify' | 'reject',
+    overrideMemberId?: string
+  ) => Promise<void>;
   askCoordinator: (instruction: string) => Promise<CoordinatorActionResponse>;
-  commitCoordinatorAction: (action: NonNullable<CoordinatorActionResponse['proposedAction']>) => void;
+  commitCoordinatorAction: (
+    action: NonNullable<CoordinatorActionResponse['proposedAction']>
+  ) => Promise<void>;
 
   // Calendar
-  addEvent: (event: Omit<CalendarEvent, 'id' | 'householdId'>) => { conflicts: ReturnType<typeof detectConflicts> };
+  addEvent: (
+    event: Omit<CalendarEvent, 'id' | 'householdId'>
+  ) => Promise<{ conflicts: ConflictInfo[]; error?: string }>;
   updateEvent: (event: CalendarEvent) => void;
   deleteEvent: (eventId: string) => void;
 
+  // Personal Schedules & Availability
+  addPersonalSchedule: (
+    entry: PersonalSchedulePayload
+  ) => Promise<{ ok: boolean; conflicts: ConflictInfo[]; error?: string }>;
+  updatePersonalSchedule: (
+    scheduleId: string,
+    updates: Partial<PersonalSchedulePayload>
+  ) => Promise<{ ok: boolean; conflicts: ConflictInfo[]; error?: string }>;
+  deletePersonalSchedule: (scheduleId: string) => Promise<{ ok: boolean; error?: string }>;
+  queryAvailabilityOverview: (
+    date: string,
+    startTime: string,
+    endTime: string
+  ) => Promise<HouseholdAvailabilityOverview | null>;
+
   // Tasks
-  addTask: (task: Omit<HouseholdTask, 'id' | 'householdId' | 'createdById'>) => void;
+  addTask: (
+    task: Omit<HouseholdTask, 'id' | 'householdId' | 'createdById'>
+  ) => Promise<{ ok: boolean; error?: string }>;
   toggleTaskStatus: (taskId: string) => void;
   acceptTaskAssignment: (taskId: string) => void;
   deleteTask: (taskId: string) => void;
 
   // Groceries
-  addGroceryItem: (item: Omit<GroceryItem, 'id' | 'householdId' | 'addedById'>) => { duplicateMerged: boolean };
-  toggleGroceryPurchased: (itemId: string) => void;
-  deleteGroceryItem: (itemId: string) => void;
+  addGroceryItem: (
+    item: GroceryPayload
+  ) => Promise<{ ok: boolean; duplicateMerged: boolean; error?: string }>;
+  updateGroceryItem: (
+    itemId: string,
+    updates: Partial<GroceryPayload>
+  ) => Promise<{ ok: boolean; error?: string }>;
+  toggleGroceryPurchased: (itemId: string) => Promise<void>;
+  deleteGroceryItem: (itemId: string) => Promise<{ ok: boolean; error?: string }>;
 
   // Bills & Documents
-  uploadBillDocument: (title: string, filename: string, rawText: string, recurring: boolean) => BillDocument;
-  markBillPaid: (billId: string) => void;
+  uploadBillDocument: (
+    title: string,
+    filename: string,
+    rawText: string,
+    recurring: boolean,
+    file?: File | null,
+    onProgress?: (stage: string) => void
+  ) => Promise<{ bill: BillDocument | null; error?: string; duplicateMerged?: boolean }>;
+  markBillPaid: (billId: string) => Promise<{ ok: boolean; error?: string }>;
+  deleteBillDocument: (billId: string) => Promise<{ ok: boolean; error?: string }>;
+  openBillDocument: (billId: string) => Promise<{ ok: boolean; error?: string }>;
 
   // Festive Planner
   createFestivePlan: (
@@ -104,7 +244,7 @@ interface GharWiseContextValue {
     date: string,
     guests: number,
     budget: number
-  ) => FestivePlan;
+  ) => FestivePlan | null;
   toggleFestiveChecklistItem: (planId: string, itemId: string) => void;
   assignFestiveChecklistItem: (planId: string, itemId: string, assigneeId: string) => void;
 
@@ -138,26 +278,55 @@ interface GharWiseContextValue {
 }
 
 const STORAGE_KEY = 'gharwise_demo_state_v1';
-const API_BASE = (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_BASE_URL || '';
 
 const GharWiseContext = createContext<GharWiseContextValue | null>(null);
 
 export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { authStatus, authUser, logout } = useAuth();
+  const { useApi: isApiMode, apiBaseUrl: API_BASE } = getApiConfig();
+
   const [store, setStore] = useState<DemoStoreState>(() => {
+    if (isApiMode) {
+      return createEmptyApiState();
+    }
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) return JSON.parse(saved);
+      if (saved) {
+        const parsed = JSON.parse(saved) as Partial<DemoStoreState>;
+        const defaults = createInitialDemoState();
+        return {
+          ...defaults,
+          ...parsed,
+          personalSchedules: Array.isArray(parsed.personalSchedules)
+            ? parsed.personalSchedules
+            : defaults.personalSchedules,
+        };
+      }
     } catch {
       // ignore storage errors
     }
     return createInitialDemoState();
   });
 
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(true);
+  const isAuthenticated = authStatus === 'authenticated';
   const [activeNav, setActiveNav] = useState<NavSection>('home');
-  const [currentUserId, setCurrentUserId] = useState<string>('mem-adwaitha');
-  const [currentHouseholdId, setCurrentHouseholdId] = useState<string>('hh-sharma');
-  const [backendMode, setBackendMode] = useState<'local-demo' | 'python-api-demo' | 'aws-connected'>('local-demo');
+  const [calendarSection, setCalendarSection] = useState<'household' | 'my-schedule'>('household');
+
+  const openMySchedule = useCallback(() => {
+    setCalendarSection('my-schedule');
+    setActiveNav('calendar');
+  }, []);
+  const [currentUserId, setCurrentUserId] = useState<string>(isApiMode ? '' : 'mem-adwaitha');
+  const [currentHouseholdId, setCurrentHouseholdId] = useState<string>(
+    isApiMode ? '' : 'hh-sharma'
+  );
+  const [memberships, setMemberships] = useState<HouseholdMember[]>([]);
+  const [workspaceLoading, setWorkspaceLoading] = useState<boolean>(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [needsHouseholdSetup, setNeedsHouseholdSetup] = useState<boolean>(false);
+  const [backendMode, setBackendMode] = useState<
+    'local-demo' | 'python-api-demo' | 'aws-connected'
+  >(isApiMode ? 'aws-connected' : 'local-demo');
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [syncingGmail, setSyncingGmail] = useState<boolean>(false);
   const [gmailStatus, setGmailStatus] = useState<GmailConnectionStatus>({
@@ -176,24 +345,171 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     verifiedMemberPhones: [],
   });
 
-  const pushToast = (title: string, tone: ToastMessage['tone'] = 'success') => {
+  const pushToast = useCallback((title: string, tone: ToastMessage['tone'] = 'success') => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     setToasts((prev) => [...prev, { id, title, tone }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4200);
-  };
+  }, []);
 
   const dismissToast = (id: string) => setToasts((prev) => prev.filter((t) => t.id !== id));
 
+  // Only persist demo data to localStorage when VITE_USE_API=false
   useEffect(() => {
+    if (isApiMode) return;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
     } catch {
       // ignore quota errors
     }
-  }, [store]);
+  }, [store, isApiMode]);
 
+  const handleApiFailure = useCallback(
+    async (err: unknown, fallbackMessage: string): Promise<string> => {
+      if (err instanceof ApiError) {
+        if (err.status === 401) {
+          pushToast('Session expired or unauthorized. Please sign in again.', 'warning');
+          setStore(createEmptyApiState());
+          setMemberships([]);
+          setCurrentHouseholdId('');
+          setCurrentUserId('');
+          await logout();
+          return err.message;
+        }
+        if (err.status === 403) {
+          pushToast(err.message || 'Access denied for this household action.', 'warning');
+          return err.message;
+        }
+        pushToast(err.message || fallbackMessage, 'warning');
+        return err.message;
+      }
+      pushToast(fallbackMessage, 'warning');
+      return fallbackMessage;
+    },
+    [logout, pushToast]
+  );
+
+  const applyWorkspacePayload = useCallback(
+    (ws: WorkspaceResponse, allMemberships: HouseholdMember[]) => {
+      const hhList: Household[] =
+        allMemberships.length > 1
+          ? allMemberships.map((m) => ({
+              id: m.householdId,
+              name: m.householdId === ws.household.id ? ws.household.name : `Household (${m.householdId})`,
+              inviteCode: m.householdId === ws.household.id ? ws.household.inviteCode : '',
+              timezone: ws.household.timezone,
+              currency: ws.household.currency,
+              createdAt: ws.household.createdAt,
+            }))
+          : ws.households?.length
+          ? ws.households
+          : [ws.household];
+
+      setStore({
+        households: hhList,
+        members: ws.members || [],
+        events: ws.events || [],
+        tasks: ws.tasks || [],
+        suggestions: ws.suggestions || [],
+        groceries: ws.groceries || [],
+        bills: ws.bills || [],
+        festivePlans: ws.festivePlans || [],
+        notifications: ws.notifications || [],
+        integrations: ws.integrations || [],
+        reviewQueue: ws.reviewQueue || [],
+        personalSchedules: ws.personalSchedules || [],
+      });
+      setCurrentHouseholdId(ws.household.id);
+      if (ws.currentMember?.id) {
+        setCurrentUserId(ws.currentMember.id);
+      } else if (ws.members?.length) {
+        setCurrentUserId(ws.members[0].id);
+      }
+      setBackendMode(ws.mode === 'aws' ? 'aws-connected' : 'python-api-demo');
+      setNeedsHouseholdSetup(false);
+      setWorkspaceError(null);
+    },
+    []
+  );
+
+  const hydrateApiWorkspace = useCallback(
+    async (explicitHouseholdId?: string | null) => {
+      if (!isApiMode || !isAuthenticated) return;
+      setWorkspaceLoading(true);
+      setWorkspaceError(null);
+      try {
+        try {
+          const health = await checkHealth();
+          setBackendMode(health.mode === 'aws' ? 'aws-connected' : 'python-api-demo');
+        } catch {
+          // Continue to authenticated API call; error will surface cleanly if backend unreachable
+        }
+
+        const { memberships: userMemberships } = await fetchMemberships();
+        setMemberships(userMemberships);
+
+        if (userMemberships.length === 0) {
+          setStore(createEmptyApiState());
+          setCurrentHouseholdId('');
+          setCurrentUserId('');
+          setNeedsHouseholdSetup(true);
+          return;
+        }
+
+        // Send X-Household-Id ONLY when user has multiple verified memberships
+        let targetHouseholdHeader: string | null = null;
+        if (userMemberships.length > 1) {
+          const candidate =
+            explicitHouseholdId ||
+            (currentHouseholdId &&
+            userMemberships.some((m) => m.householdId === currentHouseholdId)
+              ? currentHouseholdId
+              : userMemberships[0].householdId);
+          targetHouseholdHeader = candidate;
+        }
+
+        const ws = await fetchWorkspace(targetHouseholdHeader);
+        applyWorkspacePayload(ws, userMemberships);
+      } catch (err) {
+        const msg = await handleApiFailure(
+          err,
+          'Unable to load your household workspace from the backend API.'
+        );
+        setWorkspaceError(msg);
+      } finally {
+        setWorkspaceLoading(false);
+      }
+    },
+    [
+      isApiMode,
+      isAuthenticated,
+      currentHouseholdId,
+      applyWorkspacePayload,
+      handleApiFailure,
+    ]
+  );
+
+  // Clear authenticated workspace on sign-out; hydrate when signed in under API mode
+  useEffect(() => {
+    if (!isApiMode) return;
+    if (authStatus === 'unauthenticated') {
+      setStore(createEmptyApiState());
+      setMemberships([]);
+      setCurrentHouseholdId('');
+      setCurrentUserId('');
+      setWorkspaceError(null);
+      setNeedsHouseholdSetup(false);
+      setWorkspaceLoading(false);
+      return;
+    }
+    if (authStatus === 'authenticated') {
+      hydrateApiWorkspace();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isApiMode, authStatus]);
+
+  // Helper for legacy local FastAPI dev endpoints (used only when isApiMode === false)
   const apiFetch = async (path: string, options: RequestInit = {}) => {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -205,6 +521,7 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const refreshIntegrations = async () => {
+    if (isApiMode) return;
     try {
       const [healthRes, gmailRes, waRes, inboxRes] = await Promise.all([
         fetch(`${API_BASE}/api/health`),
@@ -240,6 +557,7 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   useEffect(() => {
+    if (isApiMode) return;
     refreshIntegrations();
     const params = new URLSearchParams(window.location.search);
     const gmailParam = params.get('gmail');
@@ -248,15 +566,21 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setActiveNav('settings');
       window.history.replaceState({}, '', window.location.pathname);
     } else if (gmailParam === 'error') {
-      pushToast(`Gmail connection cancelled or failed: ${params.get('reason') || 'error'}`, 'warning');
+      pushToast(
+        `Gmail connection cancelled or failed: ${params.get('reason') || 'error'}`,
+        'warning'
+      );
       setActiveNav('settings');
       window.history.replaceState({}, '', window.location.pathname);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentHouseholdId, currentUserId]);
+  }, [isApiMode, currentHouseholdId, currentUserId]);
 
   const currentHousehold = useMemo(
-    () => store.households.find((h) => h.id === currentHouseholdId) || store.households[0],
+    () =>
+      store.households.find((h) => h.id === currentHouseholdId) ||
+      store.households[0] ||
+      FALLBACK_HOUSEHOLD,
     [store.households, currentHouseholdId]
   );
 
@@ -267,7 +591,7 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const currentUser = useMemo(
-    () => members.find((m) => m.id === currentUserId) || members[0],
+    () => members.find((m) => m.id === currentUserId) || members[0] || FALLBACK_MEMBER,
     [members, currentUserId]
   );
 
@@ -279,6 +603,22 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const visibleEvents = useMemo(
     () => filterVisibleEvents(allHouseholdEvents, currentUser, members),
     [allHouseholdEvents, currentUser, members]
+  );
+
+  const allHouseholdSchedules = useMemo(
+    () =>
+      (store.personalSchedules || []).filter((s) => s.householdId === currentHousehold.id),
+    [store.personalSchedules, currentHousehold.id]
+  );
+
+  const visiblePersonalSchedules = useMemo(
+    () => filterVisibleSchedules(allHouseholdSchedules, currentUser, members),
+    [allHouseholdSchedules, currentUser, members]
+  );
+
+  const myPersonalSchedules = useMemo(
+    () => allHouseholdSchedules.filter((s) => s.memberId === currentUser.id),
+    [allHouseholdSchedules, currentUser.id]
   );
 
   const tasks = useMemo(
@@ -328,6 +668,12 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const can = (permission: Permission) => hasPermission(currentUser?.role, permission);
 
+  // Header helper: only send X-Household-Id when the user belongs to multiple verified households
+  const selectedHeaderHouseholdId = useMemo(() => {
+    if (!isApiMode) return currentHouseholdId;
+    return memberships.length > 1 ? currentHousehold.id : null;
+  }, [isApiMode, memberships.length, currentHousehold.id, currentHouseholdId]);
+
   const appendNotification = (
     householdId: string,
     title: string,
@@ -352,6 +698,7 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const signInDemo = (memberId?: string) => {
+    if (isApiMode) return;
     if (memberId) {
       const m = store.members.find((x) => x.id === memberId);
       if (m) {
@@ -359,13 +706,26 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setCurrentUserId(m.id);
       }
     }
-    setIsAuthenticated(true);
-    pushToast('Signed in to GharWise workspace');
+    pushToast('Switched household preview profile');
   };
 
-  const signOut = () => setIsAuthenticated(false);
+  const signOut = async () => {
+    if (isApiMode) {
+      setStore(createEmptyApiState());
+      setMemberships([]);
+      setCurrentHouseholdId('');
+      setCurrentUserId('');
+      setWorkspaceError(null);
+      setNeedsHouseholdSetup(false);
+    }
+    await logout();
+  };
 
   const switchMember = (memberId: string) => {
+    if (isApiMode) {
+      pushToast('Member impersonation is disabled when signed in with Cognito.', 'info');
+      return;
+    }
     const m = members.find((x) => x.id === memberId);
     if (!m) return;
     setCurrentUserId(m.id);
@@ -373,6 +733,16 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const switchHousehold = (householdId: string) => {
+    if (isApiMode) {
+      const hasMembership = memberships.some((m) => m.householdId === householdId);
+      if (!hasMembership) {
+        pushToast('Access denied: you are not a member of that household.', 'warning');
+        return;
+      }
+      setCurrentHouseholdId(householdId);
+      hydrateApiWorkspace(householdId);
+      return;
+    }
     const hh = store.households.find((h) => h.id === householdId);
     if (!hh) return;
     const firstMember = store.members.find((m) => m.householdId === householdId);
@@ -381,9 +751,35 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     pushToast(`Switched workspace to ${hh.name}`, 'info');
   };
 
-  const createHousehold = (householdName: string, founderName: string, email: string) => {
+  const createHousehold = async (
+    householdName: string,
+    founderName: string,
+    email: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (isApiMode) {
+      try {
+        const created = await createHouseholdApi({
+          name: householdName.trim(),
+          founderName: founderName.trim(),
+        });
+        await hydrateApiWorkspace(created.household.id);
+        pushToast(
+          `Created ${created.household.name} (Invite Code: ${created.household.inviteCode})`
+        );
+        return { ok: true };
+      } catch (err) {
+        const msg = await handleApiFailure(err, 'Failed to create household.');
+        return { ok: false, error: msg };
+      }
+    }
+
     const hhId = `hh-${Date.now().toString(36)}`;
-    const code = `${householdName.replace(/[^A-Za-z]/g, '').slice(0, 6).toUpperCase() || 'HOME'}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const code = `${
+      householdName
+        .replace(/[^A-Za-z]/g, '')
+        .slice(0, 6)
+        .toUpperCase() || 'HOME'
+    }-${Math.floor(1000 + Math.random() * 9000)}`;
     const founderId = `mem-${Date.now().toString(36)}`;
     const newHH: Household = {
       id: hhId,
@@ -433,16 +829,32 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }));
     setCurrentHouseholdId(hhId);
     setCurrentUserId(founderId);
-    setIsAuthenticated(true);
     pushToast(`Created ${newHH.name} (Invite Code: ${code})`);
+    return { ok: true };
   };
 
-  const joinHouseholdByCode = (
+  const joinHouseholdByCode = async (
     inviteCode: string,
     memberName: string,
     email: string,
     role: HouseholdRole
-  ) => {
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (isApiMode) {
+      try {
+        const joined = await joinHouseholdApi({
+          inviteCode: inviteCode.trim().toUpperCase(),
+          name: memberName.trim(),
+          role,
+        });
+        await hydrateApiWorkspace(joined.household.id);
+        pushToast(`Joined ${joined.household.name}!`);
+        return { ok: true };
+      } catch (err) {
+        const msg = await handleApiFailure(err, 'Could not join household.');
+        return { ok: false, error: msg };
+      }
+    }
+
     const clean = inviteCode.trim().toUpperCase();
     const target = store.households.find((h) => h.inviteCode.toUpperCase() === clean);
     if (!target) {
@@ -473,12 +885,22 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }));
     setCurrentHouseholdId(target.id);
     setCurrentUserId(newMember.id);
-    setIsAuthenticated(true);
     pushToast(`Welcome to ${target.name}, ${newMember.name}!`);
     return { ok: true };
   };
 
+  const warnDemoOnlyFeature = (featureName: string) => {
+    pushToast(
+      `${featureName} is not yet supported on the Lambda API — switch VITE_USE_API=false for local demo mode.`,
+      'info'
+    );
+  };
+
   const inviteMember = (name: string, email: string, role: HouseholdRole) => {
+    if (isApiMode) {
+      warnDemoOnlyFeature('Direct member creation (share the household invite code instead)');
+      return;
+    }
     if (!can('invite_members')) {
       pushToast('Only Admin or Parent members can invite family members.', 'warning');
       return;
@@ -513,6 +935,10 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const updateMemberRole = (memberId: string, role: HouseholdRole) => {
+    if (isApiMode) {
+      warnDemoOnlyFeature('Member role editing');
+      return;
+    }
     if (!can('manage_roles')) {
       pushToast('Only Admins can change member roles.', 'warning');
       return;
@@ -525,6 +951,10 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const updateMemberVisibility = (memberId: string, scheduleVisibility: ScheduleVisibility) => {
+    if (isApiMode) {
+      warnDemoOnlyFeature('Visibility preference updates');
+      return;
+    }
     if (memberId !== currentUser.id && !can('manage_roles')) {
       pushToast('You can only update your own schedule visibility.', 'warning');
       return;
@@ -538,13 +968,49 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     pushToast('Schedule visibility preference saved');
   };
 
-  const respondToSuggestion = (
+  const respondToSuggestion = async (
     suggestionId: string,
     decision: 'accept' | 'modify' | 'reject',
     overrideMemberId?: string
   ) => {
     const sug = suggestions.find((s) => s.id === suggestionId);
     if (!sug) return;
+
+    if (isApiMode) {
+      try {
+        const res = await confirmSuggestionApi(
+          { suggestionId, decision, assignedToId: overrideMemberId },
+          selectedHeaderHouseholdId
+        );
+        const assigneeId = overrideMemberId || sug.recommendedMemberId;
+        const assignee = members.find((m) => m.id === assigneeId) || currentUser;
+
+        setStore((prev) => ({
+          ...prev,
+          suggestions: prev.suggestions.map((s) =>
+            s.id === suggestionId ? res.suggestion : s
+          ),
+          tasks: res.createdTask ? [res.createdTask, ...prev.tasks] : prev.tasks,
+          events:
+            decision !== 'reject' && sug.relatedEventId
+              ? prev.events.map((ev) =>
+                  ev.id === sug.relatedEventId
+                    ? { ...ev, assignedToId: assignee.id, status: 'Confirmed' as const }
+                    : ev
+                )
+              : prev.events,
+        }));
+        pushToast(
+          decision === 'reject'
+            ? 'Suggestion dismissed — no changes made'
+            : `Confirmed! Assigned to ${assignee.name}.`,
+          decision === 'reject' ? 'info' : 'success'
+        );
+      } catch (err) {
+        await handleApiFailure(err, 'Failed to confirm AI suggestion.');
+      }
+      return;
+    }
 
     const assigneeId = overrideMemberId || sug.recommendedMemberId;
     const assignee = members.find((m) => m.id === assigneeId) || currentUser;
@@ -607,6 +1073,15 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const askCoordinator = async (instruction: string): Promise<CoordinatorActionResponse> => {
     const today = getTodayISO();
+    if (isApiMode) {
+      try {
+        return await coordinateApi(instruction, today, selectedHeaderHouseholdId);
+      } catch (err) {
+        const msg = await handleApiFailure(err, 'Failed to query AI Family Coordinator.');
+        throw new Error(msg);
+      }
+    }
+
     if (API_BASE) {
       try {
         const res = await fetch(`${API_BASE}/api/ai/coordinate`, {
@@ -622,18 +1097,25 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           return await res.json();
         }
       } catch {
-        // Fallback to local deterministic coordinator engine
+        // Fallback to local deterministic coordinator engine in demo mode
       }
     }
-    return runDeterministicCoordinator(instruction, members, allHouseholdEvents, bills, today);
+    return runDeterministicCoordinator(
+      instruction,
+      members,
+      allHouseholdEvents,
+      bills,
+      today,
+      allHouseholdSchedules
+    );
   };
 
-  const commitCoordinatorAction = (
+  const commitCoordinatorAction = async (
     action: NonNullable<CoordinatorActionResponse['proposedAction']>
   ) => {
     const today = getTodayISO();
     if (action.type === 'create_event') {
-      addEvent({
+      await addEvent({
         title: action.title,
         memberId: action.memberId || currentUser.id,
         assignedToId: action.assignedToId || action.memberId || currentUser.id,
@@ -652,7 +1134,7 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (action.type === 'assign_responsibility' || action.type === 'create_task') {
       const targetId = action.assignedToId || currentUser.id;
       const targetMember = members.find((m) => m.id === targetId);
-      addTask({
+      const res = await addTask({
         title: action.title,
         assignedToId: targetId,
         dueDate: action.dueDate || action.date || today,
@@ -661,17 +1143,62 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         status: 'Pending',
         accepted: targetId === currentUser.id,
       });
-      appendNotification(
-        currentHousehold.id,
-        'AI Coordinator Action Confirmed',
-        `Assigned "${action.title}" to ${targetMember?.name || 'member'}.`,
-        'coordination'
-      );
+      if (!isApiMode && res.ok) {
+        appendNotification(
+          currentHousehold.id,
+          'AI Coordinator Action Confirmed',
+          `Assigned "${action.title}" to ${targetMember?.name || 'member'}.`,
+          'coordination'
+        );
+      }
       return;
     }
 
     if (action.type === 'create_festive_plan') {
       const planDate = action.date || addDaysISO(today, 4);
+      if (isApiMode) {
+        await addEvent({
+          title: action.title,
+          memberId: currentUser.id,
+          assignedToId: currentUser.id,
+          date: planDate,
+          startTime: '18:00',
+          endTime: '22:00',
+          category: 'Festival',
+          location: 'Home',
+          recurrence: 'none',
+          reminderMinutes: 120,
+          visibility: 'full',
+          status: 'Planning',
+        });
+        for (const t of action.tasks || []) {
+          await addTask({
+            title: t.title,
+            assignedToId: t.suggestedAssigneeId || currentUser.id,
+            dueDate: planDate,
+            priority: 'Medium',
+            category: 'Festival',
+            status: 'Pending',
+            accepted: (t.suggestedAssigneeId || currentUser.id) === currentUser.id,
+          });
+        }
+        for (const name of action.groceries || []) {
+          await addGroceryItem({
+            name,
+            quantity: '1',
+            unit: 'pack',
+            category: 'Festive',
+            priority: 'Medium',
+            assignedToId: null,
+            notes: `For ${action.title}`,
+            purchased: false,
+            recurring: false,
+          });
+        }
+        pushToast(`Created ${action.title} in Calendar, Tasks & Shared Groceries!`);
+        return;
+      }
+
       const newPlan: FestivePlan = {
         id: `fst-${Date.now().toString(36)}`,
         householdId: currentHousehold.id,
@@ -711,29 +1238,68 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           },
         ],
       }));
+      for (const t of action.tasks || []) {
+        await addTask({
+          title: t.title,
+          assignedToId: t.suggestedAssigneeId || currentUser.id,
+          dueDate: planDate,
+          priority: 'Medium',
+          category: 'Festival',
+          status: 'Pending',
+          accepted: (t.suggestedAssigneeId || currentUser.id) === currentUser.id,
+        });
+      }
       if (action.groceries?.length) {
-        action.groceries.forEach((name) => {
-          addGroceryItem({
+        for (const name of action.groceries) {
+          await addGroceryItem({
             name,
-            quantity: '1 pack',
+            quantity: '1',
+            unit: 'pack',
             category: 'Festive',
+            priority: 'Medium',
+            assignedToId: null,
             notes: `For ${action.title}`,
             purchased: false,
             recurring: false,
           });
-        });
+        }
       }
-      pushToast(`Created ${action.title} with checklist & groceries!`);
+      pushToast(`Created ${action.title} in Calendar, Tasks & Groceries!`);
     }
   };
 
-  const addEvent = (eventData: Omit<CalendarEvent, 'id' | 'householdId'>) => {
+  const addEvent = async (
+    eventData: Omit<CalendarEvent, 'id' | 'householdId'>
+  ): Promise<{ conflicts: ConflictInfo[]; error?: string }> => {
+    if (isApiMode) {
+      try {
+        const res = await createEventApi(eventData, selectedHeaderHouseholdId);
+        setStore((prev) => ({
+          ...prev,
+          events: [...prev.events, res.event],
+        }));
+        pushToast(
+          res.conflicts.length > 0
+            ? `Added "${res.event.title}" (1 schedule conflict flagged)`
+            : `Added "${res.event.title}" to calendar`,
+          res.conflicts.length > 0 ? 'warning' : 'success'
+        );
+        return { conflicts: res.conflicts };
+      } catch (err) {
+        const msg = await handleApiFailure(err, 'Failed to save event to backend.');
+        return { conflicts: [], error: msg };
+      }
+    }
+
     const conflicts = detectConflicts(
       allHouseholdEvents,
       eventData.memberId,
       eventData.date,
       eventData.startTime,
-      eventData.endTime
+      eventData.endTime,
+      15,
+      undefined,
+      allHouseholdSchedules
     );
     const newEvent: CalendarEvent = {
       ...eventData,
@@ -754,6 +1320,10 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const updateEvent = (updated: CalendarEvent) => {
+    if (isApiMode) {
+      warnDemoOnlyFeature('Editing events');
+      return;
+    }
     setStore((prev) => ({
       ...prev,
       events: prev.events.map((e) => (e.id === updated.id ? updated : e)),
@@ -762,6 +1332,10 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const deleteEvent = (eventId: string) => {
+    if (isApiMode) {
+      warnDemoOnlyFeature('Deleting events');
+      return;
+    }
     setStore((prev) => ({
       ...prev,
       events: prev.events.filter((e) => e.id !== eventId),
@@ -769,7 +1343,228 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     pushToast('Removed event from calendar', 'info');
   };
 
-  const addTask = (taskData: Omit<HouseholdTask, 'id' | 'householdId' | 'createdById'>) => {
+  const addPersonalSchedule = async (
+    entry: PersonalSchedulePayload
+  ): Promise<{ ok: boolean; conflicts: ConflictInfo[]; error?: string }> => {
+    if (isApiMode) {
+      try {
+        const res = await createScheduleApi(entry, selectedHeaderHouseholdId);
+        setStore((prev) => ({
+          ...prev,
+          personalSchedules: [...(prev.personalSchedules || []), res.schedule],
+        }));
+        pushToast(
+          res.conflicts.length > 0
+            ? `Saved "${res.schedule.title}" (${res.conflicts.length} overlap noted)`
+            : `Saved "${res.schedule.title}" to My Schedule`,
+          res.conflicts.length > 0 ? 'warning' : 'success'
+        );
+        return { ok: true, conflicts: res.conflicts };
+      } catch (err) {
+        const msg = await handleApiFailure(err, 'Failed to save personal schedule.');
+        return { ok: false, conflicts: [], error: msg };
+      }
+    }
+
+    if (!currentUser?.id) {
+      return { ok: false, conflicts: [], error: 'No active member selected.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const anchorDate = entry.isRecurring ? entry.startDate || entry.date : entry.date || entry.startDate;
+    const newEntry: PersonalScheduleEntry = {
+      ...entry,
+      id: `sched-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      householdId: currentHousehold.id,
+      memberId: currentUser.id,
+      date: anchorDate,
+      startDate: anchorDate,
+      endDate: entry.isRecurring ? entry.endDate || null : null,
+      weekdays: entry.isRecurring ? entry.weekdays : [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const conflicts = detectConflicts(
+      allHouseholdEvents,
+      currentUser.id,
+      newEntry.date,
+      newEntry.startTime,
+      newEntry.endTime,
+      0,
+      undefined,
+      allHouseholdSchedules
+    );
+    setStore((prev) => ({
+      ...prev,
+      personalSchedules: [...(prev.personalSchedules || []), newEntry],
+    }));
+    pushToast(
+      conflicts.length > 0
+        ? `Saved "${newEntry.title}" (${conflicts.length} overlap noted)`
+        : `Saved "${newEntry.title}" to My Schedule`,
+      conflicts.length > 0 ? 'warning' : 'success'
+    );
+    return { ok: true, conflicts };
+  };
+
+  const updatePersonalSchedule = async (
+    scheduleId: string,
+    updates: Partial<PersonalSchedulePayload>
+  ): Promise<{ ok: boolean; conflicts: ConflictInfo[]; error?: string }> => {
+    const existing = allHouseholdSchedules.find((s) => s.id === scheduleId);
+    if (!existing) {
+      return { ok: false, conflicts: [], error: 'Personal schedule entry not found.' };
+    }
+    if (existing.memberId !== currentUser.id) {
+      const msg = 'You can only edit your own personal schedule entries.';
+      pushToast(msg, 'warning');
+      return { ok: false, conflicts: [], error: msg };
+    }
+
+    if (isApiMode) {
+      try {
+        const res = await updateScheduleApi(scheduleId, updates, selectedHeaderHouseholdId);
+        setStore((prev) => ({
+          ...prev,
+          personalSchedules: (prev.personalSchedules || []).map((s) =>
+            s.id === scheduleId ? res.schedule : s
+          ),
+        }));
+        pushToast(`Updated "${res.schedule.title}"`);
+        return { ok: true, conflicts: res.conflicts };
+      } catch (err) {
+        const msg = await handleApiFailure(err, 'Failed to update personal schedule.');
+        return { ok: false, conflicts: [], error: msg };
+      }
+    }
+
+    const merged: PersonalScheduleEntry = {
+      ...existing,
+      ...updates,
+      id: existing.id,
+      householdId: existing.householdId,
+      memberId: existing.memberId,
+      updatedAt: new Date().toISOString(),
+    };
+    const anchorDate = merged.isRecurring
+      ? merged.startDate || merged.date
+      : merged.date || merged.startDate;
+    merged.date = anchorDate;
+    merged.startDate = anchorDate;
+    if (!merged.isRecurring) {
+      merged.weekdays = [];
+      merged.endDate = null;
+    }
+    const conflicts = detectConflicts(
+      allHouseholdEvents,
+      currentUser.id,
+      merged.date,
+      merged.startTime,
+      merged.endTime,
+      0,
+      undefined,
+      allHouseholdSchedules,
+      scheduleId
+    );
+    setStore((prev) => ({
+      ...prev,
+      personalSchedules: (prev.personalSchedules || []).map((s) =>
+        s.id === scheduleId ? merged : s
+      ),
+    }));
+    pushToast(`Updated "${merged.title}"`);
+    return { ok: true, conflicts };
+  };
+
+  const deletePersonalSchedule = async (
+    scheduleId: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const existing = allHouseholdSchedules.find((s) => s.id === scheduleId);
+    if (!existing) {
+      return { ok: false, error: 'Personal schedule entry not found.' };
+    }
+    if (existing.memberId !== currentUser.id) {
+      const msg = 'You can only delete your own personal schedule entries.';
+      pushToast(msg, 'warning');
+      return { ok: false, error: msg };
+    }
+
+    if (isApiMode) {
+      try {
+        await deleteScheduleApi(scheduleId, selectedHeaderHouseholdId);
+        setStore((prev) => ({
+          ...prev,
+          personalSchedules: (prev.personalSchedules || []).filter((s) => s.id !== scheduleId),
+        }));
+        pushToast('Deleted schedule entry', 'info');
+        return { ok: true };
+      } catch (err) {
+        const msg = await handleApiFailure(err, 'Failed to delete personal schedule.');
+        return { ok: false, error: msg };
+      }
+    }
+
+    setStore((prev) => ({
+      ...prev,
+      personalSchedules: (prev.personalSchedules || []).filter((s) => s.id !== scheduleId),
+    }));
+    pushToast('Deleted schedule entry', 'info');
+    return { ok: true };
+  };
+
+  const queryAvailabilityOverview = useCallback(
+    async (
+      date: string,
+      startTime: string,
+      endTime: string
+    ): Promise<HouseholdAvailabilityOverview | null> => {
+      if (isApiMode) {
+        try {
+          return await fetchAvailabilityOverviewApi(
+            { date, startTime, endTime },
+            selectedHeaderHouseholdId
+          );
+        } catch (err) {
+          await handleApiFailure(err, 'Unable to load household availability overview.');
+          return null;
+        }
+      }
+
+      return buildHouseholdAvailabilityOverview(
+        members,
+        visibleEvents,
+        visiblePersonalSchedules,
+        date,
+        startTime,
+        endTime,
+        0
+      );
+    },
+    [
+      handleApiFailure,
+      isApiMode,
+      members,
+      selectedHeaderHouseholdId,
+      visibleEvents,
+      visiblePersonalSchedules,
+    ]
+  );
+
+  const addTask = async (
+    taskData: Omit<HouseholdTask, 'id' | 'householdId' | 'createdById'>
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (isApiMode) {
+      try {
+        const res = await createTaskApi(taskData, selectedHeaderHouseholdId);
+        setStore((prev) => ({ ...prev, tasks: [res.task, ...prev.tasks] }));
+        pushToast(`Added task "${res.task.title}"`);
+        return { ok: true };
+      } catch (err) {
+        const msg = await handleApiFailure(err, 'Failed to create task.');
+        return { ok: false, error: msg };
+      }
+    }
+
     const newTask: HouseholdTask = {
       ...taskData,
       id: `tsk-${Date.now().toString(36)}`,
@@ -787,9 +1582,14 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       );
     }
     pushToast(`Added task "${newTask.title}"`);
+    return { ok: true };
   };
 
   const toggleTaskStatus = (taskId: string) => {
+    if (isApiMode) {
+      warnDemoOnlyFeature('Task status updates');
+      return;
+    }
     setStore((prev) => ({
       ...prev,
       tasks: prev.tasks.map((t) =>
@@ -801,6 +1601,10 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const acceptTaskAssignment = (taskId: string) => {
+    if (isApiMode) {
+      warnDemoOnlyFeature('Task acceptance updates');
+      return;
+    }
     setStore((prev) => ({
       ...prev,
       tasks: prev.tasks.map((t) => (t.id === taskId ? { ...t, accepted: true } : t)),
@@ -809,13 +1613,45 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const deleteTask = (taskId: string) => {
+    if (isApiMode) {
+      warnDemoOnlyFeature('Deleting tasks');
+      return;
+    }
     setStore((prev) => ({ ...prev, tasks: prev.tasks.filter((t) => t.id !== taskId) }));
     pushToast('Task deleted', 'info');
   };
 
-  const addGroceryItem = (itemData: Omit<GroceryItem, 'id' | 'householdId' | 'addedById'>) => {
+  const addGroceryItem = async (
+    itemData: GroceryPayload
+  ): Promise<{ ok: boolean; duplicateMerged: boolean; error?: string }> => {
+    if (isApiMode) {
+      try {
+        const res = await createGroceryApi(itemData, selectedHeaderHouseholdId);
+        setStore((prev) => {
+          const exists = prev.groceries.some((g) => g.id === res.grocery.id);
+          return {
+            ...prev,
+            groceries: exists
+              ? prev.groceries.map((g) => (g.id === res.grocery.id ? res.grocery : g))
+              : [res.grocery, ...prev.groceries],
+          };
+        });
+        pushToast(
+          res.duplicateMerged
+            ? `Updated existing "${res.grocery.name}"`
+            : `Added "${res.grocery.name}" to grocery list`,
+          res.duplicateMerged ? 'info' : 'success'
+        );
+        return { ok: true, duplicateMerged: res.duplicateMerged };
+      } catch (err) {
+        const msg = await handleApiFailure(err, 'Failed to add grocery item.');
+        return { ok: false, duplicateMerged: false, error: msg };
+      }
+    }
+
     const normalized = itemData.name.trim().toLowerCase();
     const existing = groceries.find((g) => g.name.trim().toLowerCase() === normalized);
+    const nowIso = new Date().toISOString();
     if (existing) {
       setStore((prev) => ({
         ...prev,
@@ -825,58 +1661,272 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 ...g,
                 purchased: false,
                 quantity: itemData.quantity || g.quantity,
+                unit: itemData.unit !== undefined ? itemData.unit : g.unit,
+                category: itemData.category || g.category,
+                priority: itemData.priority || g.priority || 'Medium',
+                assignedToId:
+                  itemData.assignedToId !== undefined ? itemData.assignedToId : g.assignedToId,
                 notes: itemData.notes || g.notes,
+                updatedAt: nowIso,
               }
             : g
         ),
       }));
       pushToast(`Duplicate prevented: updated existing "${existing.name}"`, 'info');
-      return { duplicateMerged: true };
+      return { ok: true, duplicateMerged: true };
     }
     const newItem: GroceryItem = {
       ...itemData,
       id: `grc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
       householdId: currentHousehold.id,
+      priority: itemData.priority || 'Medium',
+      unit: itemData.unit || '',
+      assignedToId: itemData.assignedToId || null,
       addedById: currentUser.id,
+      createdById: currentUser.id,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
     setStore((prev) => ({ ...prev, groceries: [newItem, ...prev.groceries] }));
     pushToast(`Added "${newItem.name}" to grocery list`);
-    return { duplicateMerged: false };
+    return { ok: true, duplicateMerged: false };
   };
 
-  const toggleGroceryPurchased = (itemId: string) => {
+  const updateGroceryItem = async (
+    itemId: string,
+    updates: Partial<GroceryPayload>
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const existing = groceries.find((g) => g.id === itemId);
+    if (!existing) {
+      return { ok: false, error: 'Grocery item not found.' };
+    }
+
+    if (isApiMode) {
+      try {
+        const res = await updateGroceryApi(itemId, updates, selectedHeaderHouseholdId);
+        setStore((prev) => ({
+          ...prev,
+          groceries: prev.groceries.map((g) => (g.id === itemId ? res.grocery : g)),
+        }));
+        pushToast(`Updated "${res.grocery.name}"`);
+        return { ok: true };
+      } catch (err) {
+        const msg = await handleApiFailure(err, 'Failed to update grocery item.');
+        return { ok: false, error: msg };
+      }
+    }
+
+    const updated: GroceryItem = {
+      ...existing,
+      ...updates,
+      id: existing.id,
+      householdId: existing.householdId,
+      updatedAt: new Date().toISOString(),
+    };
+    setStore((prev) => ({
+      ...prev,
+      groceries: prev.groceries.map((g) => (g.id === itemId ? updated : g)),
+    }));
+    pushToast(`Updated "${updated.name}"`);
+    return { ok: true };
+  };
+
+  const toggleGroceryPurchased = async (itemId: string) => {
+    const existing = groceries.find((g) => g.id === itemId);
+    if (!existing) return;
+    const nextPurchased = !existing.purchased;
+
+    if (isApiMode) {
+      try {
+        const res = await updateGroceryApi(
+          itemId,
+          { purchased: nextPurchased },
+          selectedHeaderHouseholdId
+        );
+        setStore((prev) => ({
+          ...prev,
+          groceries: prev.groceries.map((g) => (g.id === itemId ? res.grocery : g)),
+        }));
+      } catch (err) {
+        await handleApiFailure(err, 'Failed to update purchase status.');
+      }
+      return;
+    }
+
     setStore((prev) => ({
       ...prev,
       groceries: prev.groceries.map((g) =>
-        g.id === itemId ? { ...g, purchased: !g.purchased } : g
+        g.id === itemId ? { ...g, purchased: nextPurchased, updatedAt: new Date().toISOString() } : g
       ),
     }));
   };
 
-  const deleteGroceryItem = (itemId: string) => {
+  const deleteGroceryItem = async (itemId: string): Promise<{ ok: boolean; error?: string }> => {
+    if (isApiMode) {
+      try {
+        await deleteGroceryApi(itemId, selectedHeaderHouseholdId);
+        setStore((prev) => ({
+          ...prev,
+          groceries: prev.groceries.filter((g) => g.id !== itemId),
+        }));
+        pushToast('Removed grocery item', 'info');
+        return { ok: true };
+      } catch (err) {
+        const msg = await handleApiFailure(err, 'Failed to delete grocery item.');
+        return { ok: false, error: msg };
+      }
+    }
+
     setStore((prev) => ({
       ...prev,
       groceries: prev.groceries.filter((g) => g.id !== itemId),
     }));
+    pushToast('Removed grocery item', 'info');
+    return { ok: true };
   };
 
-  const uploadBillDocument = (
+  const uploadBillDocument = async (
     title: string,
     filename: string,
     rawText: string,
-    recurring: boolean
-  ): BillDocument => {
-    const extracted = extractBillLocally(filename, `${title} ${rawText}`);
+    recurring: boolean,
+    file?: File | null,
+    onProgress?: (stage: string) => void
+  ): Promise<{ bill: BillDocument | null; error?: string; duplicateMerged?: boolean }> => {
+    if (isApiMode) {
+      if (!file) {
+        const msg =
+          'Select a PDF or image bill file to upload to Amazon S3 and extract via Document OCR.';
+        pushToast(msg, 'warning');
+        return { bill: null, error: msg };
+      }
+      try {
+        onProgress?.('Requesting secure S3 upload URL...');
+        const uploadMeta = await getBillUploadUrlApi(
+          {
+            filename: file.name || filename,
+            contentType: file.type || 'application/pdf',
+            fileSize: file.size,
+          },
+          selectedHeaderHouseholdId
+        );
+
+        onProgress?.('Uploading document to Amazon S3...');
+        await uploadFileToS3PresignedUrl(
+          uploadMeta.uploadUrl,
+          file,
+          uploadMeta.contentType
+        );
+
+        onProgress?.('Extracting bill details with Document OCR...');
+        let processRes = await processBillDocumentApi(
+          {
+            billId: uploadMeta.billId,
+            s3Key: uploadMeta.s3Key,
+            filename: file.name || filename,
+            contentType: uploadMeta.contentType,
+            title: title.trim() || undefined,
+            recurring,
+          },
+          selectedHeaderHouseholdId
+        );
+
+        let attempts = 0;
+        while ('status' in processRes && processRes.status === 'processing' && attempts < 15) {
+          attempts += 1;
+          onProgress?.(`Analyzing multi-page PDF with Document OCR (${attempts}/15)...`);
+          await new Promise((r) => setTimeout(r, 2000));
+          processRes = await processBillDocumentApi(
+            {
+              billId: uploadMeta.billId,
+              s3Key: uploadMeta.s3Key,
+              filename: file.name || filename,
+              contentType: uploadMeta.contentType,
+              title: title.trim() || undefined,
+              recurring,
+              jobId: processRes.jobId,
+              jobType: processRes.jobType,
+            },
+            selectedHeaderHouseholdId
+          );
+        }
+
+        if ('status' in processRes && processRes.status === 'processing') {
+          const msg =
+            'Document uploaded to S3, but Document OCR PDF analysis is taking longer than expected. Please retry processing in a moment.';
+          pushToast(msg, 'warning');
+          return { bill: null, error: msg };
+        }
+
+        const completed = processRes as { bill: BillDocument; duplicateMerged: boolean };
+        setStore((prev) => {
+          const exists = prev.bills.some((b) => b.id === completed.bill.id);
+          return {
+            ...prev,
+            bills: exists
+              ? prev.bills.map((b) => (b.id === completed.bill.id ? completed.bill : b))
+              : [completed.bill, ...prev.bills],
+          };
+        });
+        pushToast(
+          completed.duplicateMerged
+            ? `Updated recurring bill "${completed.bill.title}" in DynamoDB`
+            : `Extracted & saved "${completed.bill.title}" via S3 + Document OCR`,
+          completed.duplicateMerged ? 'info' : 'success'
+        );
+        return { bill: completed.bill, duplicateMerged: completed.duplicateMerged };
+      } catch (err) {
+        const msg = await handleApiFailure(
+          err,
+          'AWS S3 / Document OCR bill upload and extraction failed.'
+        );
+        return { bill: null, error: msg };
+      }
+    }
+
+    const effectiveName = file?.name || filename;
+    const extracted = extractBillLocally(effectiveName, `${title} ${rawText}`);
+    const monthPrefix = extracted.dueDate.slice(0, 7);
+    const candidateTitle = title.trim() || `${extracted.category} Bill`;
+
+    const existingRecurring = recurring
+      ? bills.find(
+          (b) =>
+            b.recurring &&
+            b.title.trim().toLowerCase() === candidateTitle.toLowerCase() &&
+            b.dueDate.slice(0, 7) === monthPrefix &&
+            Math.abs(b.amount - extracted.amount) < 0.01
+        )
+      : undefined;
+
+    if (existingRecurring) {
+      const updatedBill: BillDocument = {
+        ...existingRecurring,
+        category: extracted.category,
+        amount: extracted.amount,
+        dueDate: extracted.dueDate,
+        s3Key: `demo/${currentHousehold.id}/${effectiveName}`,
+        extractionMethod: extracted.extractionMethod,
+        uploadedAt: getTodayISO(),
+      };
+      setStore((prev) => ({
+        ...prev,
+        bills: prev.bills.map((b) => (b.id === existingRecurring.id ? updatedBill : b)),
+      }));
+      pushToast(`Duplicate prevented: updated existing recurring "${updatedBill.title}"`, 'info');
+      return { bill: updatedBill, duplicateMerged: true };
+    }
+
     const newBill: BillDocument = {
       id: `bil-${Date.now().toString(36)}`,
       householdId: currentHousehold.id,
-      title: title.trim() || `${extracted.category} Bill`,
+      title: candidateTitle,
       category: extracted.category,
       amount: extracted.amount,
       dueDate: extracted.dueDate,
       status: 'Upcoming',
       recurring,
-      s3Key: `demo/${currentHousehold.id}/${filename}`,
+      s3Key: `demo/${currentHousehold.id}/${effectiveName}`,
       extractionMethod: extracted.extractionMethod,
       uploadedAt: getTodayISO(),
     };
@@ -888,15 +1938,72 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       'bill'
     );
     pushToast(`Uploaded & extracted "${newBill.title}"`);
-    return newBill;
+    return { bill: newBill, duplicateMerged: false };
   };
 
-  const markBillPaid = (billId: string) => {
+  const markBillPaid = async (billId: string): Promise<{ ok: boolean; error?: string }> => {
+    if (isApiMode) {
+      try {
+        const res = await updateBillApi(billId, { status: 'Paid' }, selectedHeaderHouseholdId);
+        setStore((prev) => ({
+          ...prev,
+          bills: prev.bills.map((b) => (b.id === billId ? res.bill : b)),
+        }));
+        pushToast(`Marked "${res.bill.title}" as Paid`);
+        return { ok: true };
+      } catch (err) {
+        const msg = await handleApiFailure(err, 'Failed to mark bill as paid.');
+        return { ok: false, error: msg };
+      }
+    }
     setStore((prev) => ({
       ...prev,
       bills: prev.bills.map((b) => (b.id === billId ? { ...b, status: 'Paid' } : b)),
     }));
     pushToast('Bill marked as paid');
+    return { ok: true };
+  };
+
+  const deleteBillDocument = async (
+    billId: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (isApiMode) {
+      try {
+        await deleteBillApi(billId, selectedHeaderHouseholdId);
+        setStore((prev) => ({
+          ...prev,
+          bills: prev.bills.filter((b) => b.id !== billId),
+        }));
+        pushToast('Deleted bill document from vault', 'info');
+        return { ok: true };
+      } catch (err) {
+        const msg = await handleApiFailure(err, 'Failed to delete bill document.');
+        return { ok: false, error: msg };
+      }
+    }
+    setStore((prev) => ({
+      ...prev,
+      bills: prev.bills.filter((b) => b.id !== billId),
+    }));
+    pushToast('Deleted bill document', 'info');
+    return { ok: true };
+  };
+
+  const openBillDocument = async (
+    billId: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!isApiMode) {
+      pushToast('Presigned S3 document download is available in AWS mode.', 'info');
+      return { ok: false, error: 'Demo mode only' };
+    }
+    try {
+      const res = await getBillDownloadUrlApi(billId, selectedHeaderHouseholdId);
+      window.open(res.downloadUrl, '_blank', 'noopener,noreferrer');
+      return { ok: true };
+    } catch (err) {
+      const msg = await handleApiFailure(err, 'Failed to generate document download link.');
+      return { ok: false, error: msg };
+    }
   };
 
   const createFestivePlan = (
@@ -905,7 +2012,11 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     date: string,
     guests: number,
     budget: number
-  ): FestivePlan => {
+  ): FestivePlan | null => {
+    if (isApiMode) {
+      warnDemoOnlyFeature('Festive planner persistence');
+      return null;
+    }
     const adults = members.filter((m) => m.role !== 'Child');
     const m1 = adults[0] || currentUser;
     const m2 = adults[1] || m1;
@@ -920,12 +2031,48 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       guests,
       budget,
       checklist: [
-        { id: `fc-${Date.now()}-1`, title: `Buy ${occasion} sweets & gifts`, assigneeId: m1.id, completed: false, dueDate: addDaysISO(date, -2) },
-        { id: `fc-${Date.now()}-2`, title: `Buy groceries for ${guests} guests`, assigneeId: m2.id, completed: false, dueDate: addDaysISO(date, -1) },
-        { id: `fc-${Date.now()}-3`, title: 'Clean guest rooms & living area', assigneeId: m2.id, completed: false, dueDate: addDaysISO(date, -1) },
-        { id: `fc-${Date.now()}-4`, title: 'Prepare decorations & lighting', assigneeId: m3.id, completed: false, dueDate: date },
-        { id: `fc-${Date.now()}-5`, title: `Plan food menu (${guests} guests)`, assigneeId: m1.id, completed: false, dueDate: addDaysISO(date, -2) },
-        { id: `fc-${Date.now()}-6`, title: 'Arrange dining & seating', assigneeId: m2.id, completed: false, dueDate: date },
+        {
+          id: `fc-${Date.now()}-1`,
+          title: `Buy ${occasion} sweets & gifts`,
+          assigneeId: m1.id,
+          completed: false,
+          dueDate: addDaysISO(date, -2),
+        },
+        {
+          id: `fc-${Date.now()}-2`,
+          title: `Buy groceries for ${guests} guests`,
+          assigneeId: m2.id,
+          completed: false,
+          dueDate: addDaysISO(date, -1),
+        },
+        {
+          id: `fc-${Date.now()}-3`,
+          title: 'Clean guest rooms & living area',
+          assigneeId: m2.id,
+          completed: false,
+          dueDate: addDaysISO(date, -1),
+        },
+        {
+          id: `fc-${Date.now()}-4`,
+          title: 'Prepare decorations & lighting',
+          assigneeId: m3.id,
+          completed: false,
+          dueDate: date,
+        },
+        {
+          id: `fc-${Date.now()}-5`,
+          title: `Plan food menu (${guests} guests)`,
+          assigneeId: m1.id,
+          completed: false,
+          dueDate: addDaysISO(date, -2),
+        },
+        {
+          id: `fc-${Date.now()}-6`,
+          title: 'Arrange dining & seating',
+          assigneeId: m2.id,
+          completed: false,
+          dueDate: date,
+        },
       ],
     };
 
@@ -957,6 +2104,10 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const toggleFestiveChecklistItem = (planId: string, itemId: string) => {
+    if (isApiMode) {
+      warnDemoOnlyFeature('Festive checklist updates');
+      return;
+    }
     setStore((prev) => ({
       ...prev,
       festivePlans: prev.festivePlans.map((p) =>
@@ -973,6 +2124,10 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const assignFestiveChecklistItem = (planId: string, itemId: string, assigneeId: string) => {
+    if (isApiMode) {
+      warnDemoOnlyFeature('Festive checklist assignments');
+      return;
+    }
     setStore((prev) => ({
       ...prev,
       festivePlans: prev.festivePlans.map((p) =>
@@ -990,11 +2145,18 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const connectGmail = async () => {
+    if (isApiMode) {
+      warnDemoOnlyFeature('Gmail OAuth');
+      return;
+    }
     try {
       const res = await apiFetch('/api/integrations/gmail/auth-url');
       const data = await res.json();
       if (!res.ok) {
-        pushToast(data.detail || 'Google OAuth credentials are not configured on backend.', 'warning');
+        pushToast(
+          data.detail || 'Google OAuth credentials are not configured on backend.',
+          'warning'
+        );
         return;
       }
       if (data.authUrl) {
@@ -1006,6 +2168,10 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const syncGmail = async () => {
+    if (isApiMode) {
+      warnDemoOnlyFeature('Gmail sync');
+      return;
+    }
     setSyncingGmail(true);
     try {
       const res = await apiFetch('/api/integrations/gmail/sync', { method: 'POST' });
@@ -1027,6 +2193,10 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const disconnectGmail = async () => {
+    if (isApiMode) {
+      warnDemoOnlyFeature('Gmail disconnect');
+      return;
+    }
     try {
       const res = await apiFetch('/api/integrations/gmail/disconnect', { method: 'POST' });
       if (res.ok) {
@@ -1039,6 +2209,10 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const linkWhatsAppPhone = async (memberId: string, phone: string) => {
+    if (isApiMode) {
+      warnDemoOnlyFeature('WhatsApp phone linking');
+      return;
+    }
     try {
       const res = await apiFetch('/api/integrations/whatsapp/link-phone', {
         method: 'POST',
@@ -1064,7 +2238,10 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           m.id === memberId ? { ...m, phone, whatsappVerified: true } : m
         ),
       }));
-      pushToast('Saved phone locally (start FastAPI backend to persist for Cloud API webhooks).', 'info');
+      pushToast(
+        'Saved phone locally (start FastAPI backend to persist for Cloud API webhooks).',
+        'info'
+      );
     }
   };
 
@@ -1081,10 +2258,13 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       description?: string;
     }
   ) => {
+    if (isApiMode) {
+      warnDemoOnlyFeature('Inbox confirmation');
+      return;
+    }
     const item = reviewQueue.find((r) => r.id === itemId);
     if (!item) return;
 
-    // Try backend first so server-side deduplication & storage stay authoritative
     try {
       const res = await apiFetch(`/api/inbox/${itemId}/confirm`, {
         method: 'POST',
@@ -1131,7 +2311,7 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return;
       }
     } catch {
-      // Offline local fallback
+      // Offline local demo fallback
     }
 
     const updatedItem: ReviewQueueItem = {
@@ -1159,7 +2339,7 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }));
 
     if (action === 'add_to_calendar') {
-      addEvent({
+      await addEvent({
         title: updatedItem.extractedTitle,
         memberId: updatedItem.suggestedMemberId || currentUser.id,
         assignedToId: updatedItem.suggestedMemberId || currentUser.id,
@@ -1174,7 +2354,7 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         status: 'Confirmed',
       });
     } else if (action === 'create_task') {
-      addTask({
+      await addTask({
         title: updatedItem.extractedTitle,
         assignedToId: updatedItem.suggestedMemberId || currentUser.id,
         dueDate: updatedItem.extractedDate || getTodayISO(),
@@ -1187,6 +2367,7 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const toggleIntegration = (integrationId: string) => {
+    if (isApiMode) return;
     setStore((prev) => ({
       ...prev,
       integrations: prev.integrations.map((i) =>
@@ -1207,6 +2388,7 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const resolveReviewItem = (itemId: string, approve: boolean) => {
+    if (isApiMode) return;
     const item = reviewQueue.find((r) => r.id === itemId);
     if (!item) return;
 
@@ -1246,6 +2428,7 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const addSimulatedWhatsAppForward = (sender: string, text: string) => {
+    if (isApiMode) return;
     const timeMatch = text.match(/(\d{1,2}(?::\d{2})?\s*(?:am|pm))/i);
     let parsedTime = '17:00';
     if (timeMatch) {
@@ -1278,6 +2461,15 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const markAllNotificationsRead = () => {
+    if (isApiMode) {
+      setStore((prev) => ({
+        ...prev,
+        notifications: prev.notifications.map((n) =>
+          n.householdId === currentHousehold.id ? { ...n, read: true } : n
+        ),
+      }));
+      return;
+    }
     setStore((prev) => ({
       ...prev,
       notifications: prev.notifications.map((n) =>
@@ -1287,6 +2479,10 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const resetDemoData = () => {
+    if (isApiMode) {
+      hydrateApiWorkspace(selectedHeaderHouseholdId);
+      return;
+    }
     const fresh = createInitialDemoState();
     setStore(fresh);
     setCurrentHouseholdId('hh-sharma');
@@ -1298,8 +2494,18 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     <GharWiseContext.Provider
       value={{
         isAuthenticated,
+        isApiMode,
+        authUser,
+        workspaceLoading,
+        workspaceError,
+        needsHouseholdSetup,
+        memberships,
+        retryWorkspaceLoad: () => hydrateApiWorkspace(selectedHeaderHouseholdId),
         activeNav,
         setActiveNav,
+        calendarSection,
+        setCalendarSection,
+        openMySchedule,
         backendMode,
         currentUser,
         currentHousehold,
@@ -1307,6 +2513,9 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         members,
         visibleEvents,
         allHouseholdEvents,
+        allHouseholdSchedules,
+        visiblePersonalSchedules,
+        myPersonalSchedules,
         tasks,
         suggestions,
         groceries,
@@ -1334,15 +2543,22 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         addEvent,
         updateEvent,
         deleteEvent,
+        addPersonalSchedule,
+        updatePersonalSchedule,
+        deletePersonalSchedule,
+        queryAvailabilityOverview,
         addTask,
         toggleTaskStatus,
         acceptTaskAssignment,
         deleteTask,
         addGroceryItem,
+        updateGroceryItem,
         toggleGroceryPurchased,
         deleteGroceryItem,
         uploadBillDocument,
         markBillPaid,
+        deleteBillDocument,
+        openBillDocument,
         createFestivePlan,
         toggleFestiveChecklistItem,
         assignFestiveChecklistItem,

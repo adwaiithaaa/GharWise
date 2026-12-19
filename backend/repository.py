@@ -4,7 +4,41 @@ import json
 import os
 import threading
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
+
+_INTERNAL_DDB_KEYS = {"PK", "SK", "GSI1PK", "GSI1SK", "GSI2PK", "GSI2SK"}
+
+
+class DuplicateMembershipError(Exception):
+    """Raised when a Cognito user attempts to join a household they already belong to."""
+
+
+def _to_ddb_value(value: Any) -> Any:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        return Decimal(str(value))
+    if isinstance(value, dict):
+        return {k: _to_ddb_value(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_to_ddb_value(v) for v in value]
+    return value
+
+
+def _from_ddb_value(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return int(value) if value == int(value) else float(value)
+    if isinstance(value, dict):
+        return {k: _from_ddb_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_from_ddb_value(v) for v in value]
+    return value
+
+
+def _strip_ddb_keys(item: Dict[str, Any]) -> Dict[str, Any]:
+    cleaned = _from_ddb_value(item)
+    return {k: v for k, v in cleaned.items() if k not in _INTERNAL_DDB_KEYS}
 
 
 def _today_iso(offset_days: int = 0) -> str:
@@ -12,6 +46,7 @@ def _today_iso(offset_days: int = 0) -> str:
 
 
 def build_seed_data() -> Dict[str, Any]:
+    yesterday = _today_iso(-1)
     today = _today_iso(0)
     tomorrow = _today_iso(1)
     weekend = _today_iso(3)
@@ -312,9 +347,9 @@ def build_seed_data() -> Dict[str, Any]:
             {"id": "grc-4", "householdId": "hh-sharma", "name": "Whole Wheat Atta", "quantity": "5 kg", "category": "Pantry", "notes": "", "purchased": True, "recurring": True, "addedById": "mem-rohan"},
         ],
         "bills": [
-            {"id": "bil-1", "householdId": "hh-sharma", "title": "Tata Power Electricity Bill", "category": "Electricity", "amount": 3480, "dueDate": next_week, "status": "Upcoming", "recurring": True, "s3Key": "demo/hh-sharma/electricity-dec.pdf", "extractionMethod": "Demo Sample (Textract ready)"},
-            {"id": "bil-2", "householdId": "hh-sharma", "title": "JioFiber Home Broadband", "category": "Internet", "amount": 1179, "dueDate": tomorrow, "status": "Upcoming", "recurring": True, "s3Key": "demo/hh-sharma/broadband-dec.pdf", "extractionMethod": "Demo Sample (Textract ready)"},
-            {"id": "bil-3", "householdId": "hh-sharma", "title": "Mahanagar Piped Gas", "category": "Utilities", "amount": 940, "dueDate": today, "status": "Paid", "recurring": True, "s3Key": "demo/hh-sharma/gas-nov.pdf", "extractionMethod": "Demo Sample (Textract ready)"},
+            {"id": "bil-1", "householdId": "hh-sharma", "title": "Tata Power Electricity Bill", "category": "Electricity", "amount": 3480, "dueDate": next_week, "status": "Upcoming", "recurring": True, "s3Key": "demo/hh-sharma/electricity-dec.pdf", "extractionMethod": "Demo Sample (Local OCR ready)"},
+            {"id": "bil-2", "householdId": "hh-sharma", "title": "JioFiber Home Broadband", "category": "Internet", "amount": 1179, "dueDate": tomorrow, "status": "Upcoming", "recurring": True, "s3Key": "demo/hh-sharma/broadband-dec.pdf", "extractionMethod": "Demo Sample (Local OCR ready)"},
+            {"id": "bil-3", "householdId": "hh-sharma", "title": "Mahanagar Piped Gas", "category": "Utilities", "amount": 940, "dueDate": today, "status": "Paid", "recurring": True, "s3Key": "demo/hh-sharma/gas-nov.pdf", "extractionMethod": "Demo Sample (Local OCR ready)"},
         ],
         "festivePlans": [
             {
@@ -342,19 +377,193 @@ def build_seed_data() -> Dict[str, Any]:
             {"id": "int-wa", "householdId": "hh-sharma", "provider": "WhatsApp Business", "connectionState": "disconnected", "status": "Disconnected", "accountLabel": "Not configured", "scope": "Forwarded messages via WhatsApp Cloud API", "enabled": False},
         ],
         "reviewQueue": [],
+        "personalSchedules": [
+            {
+                "id": "sched-mom-work",
+                "householdId": "hh-sharma",
+                "memberId": "mem-adwaitha",
+                "title": "Work & Client Sprint",
+                "category": "Work",
+                "entryType": "busy",
+                "date": yesterday,
+                "startTime": "09:00",
+                "endTime": "20:00",
+                "isRecurring": True,
+                "weekdays": ["mon", "tue", "wed", "thu", "fri"],
+                "startDate": yesterday,
+                "endDate": None,
+                "visibility": "full",
+            },
+            {
+                "id": "sched-mom-free",
+                "householdId": "hh-sharma",
+                "memberId": "mem-adwaitha",
+                "title": "Available for family & errands",
+                "category": "Personal",
+                "entryType": "available",
+                "date": yesterday,
+                "startTime": "20:00",
+                "endTime": "22:00",
+                "isRecurring": True,
+                "weekdays": ["mon", "tue", "wed", "thu", "fri"],
+                "startDate": yesterday,
+                "endDate": None,
+                "visibility": "full",
+            },
+            {
+                "id": "sched-dad-work",
+                "householdId": "hh-sharma",
+                "memberId": "mem-rohan",
+                "title": "Office Shift — Lower Parel",
+                "category": "Work",
+                "entryType": "busy",
+                "date": yesterday,
+                "startTime": "09:00",
+                "endTime": "17:00",
+                "isRecurring": True,
+                "weekdays": ["mon", "tue", "wed", "thu", "fri"],
+                "startDate": yesterday,
+                "endDate": None,
+                "visibility": "full",
+            },
+            {
+                "id": "sched-dad-free",
+                "householdId": "hh-sharma",
+                "memberId": "mem-rohan",
+                "title": "Declared Available for Pickups & Errands",
+                "category": "Personal",
+                "entryType": "available",
+                "date": yesterday,
+                "startTime": "17:00",
+                "endTime": "21:00",
+                "isRecurring": True,
+                "weekdays": ["mon", "tue", "wed", "thu", "fri", "sat"],
+                "startDate": yesterday,
+                "endDate": None,
+                "visibility": "full",
+            },
+            {
+                "id": "sched-aarav-school",
+                "householdId": "hh-sharma",
+                "memberId": "mem-aarav",
+                "title": "School & Tuition Classes",
+                "category": "Classes",
+                "entryType": "busy",
+                "date": yesterday,
+                "startTime": "08:00",
+                "endTime": "15:30",
+                "isRecurring": True,
+                "weekdays": ["mon", "tue", "wed", "thu", "fri"],
+                "startDate": yesterday,
+                "endDate": None,
+                "visibility": "full",
+            },
+            {
+                "id": "sched-meera-free",
+                "householdId": "hh-patel",
+                "memberId": "mem-patel-meera",
+                "title": "Available for household errands",
+                "category": "Personal",
+                "entryType": "available",
+                "date": yesterday,
+                "startTime": "16:00",
+                "endTime": "20:00",
+                "isRecurring": True,
+                "weekdays": ["mon", "tue", "wed", "thu", "fri", "sat"],
+                "startDate": yesterday,
+                "endDate": None,
+                "visibility": "full",
+            },
+        ],
     }
 
 
 class HouseholdRepository:
-    """Abstracts DynamoDB vs local JSON/in-memory persistence."""
+    """Abstracts DynamoDB single-table persistence vs local JSON/in-memory fallback."""
 
-    def __init__(self, config: Any):
+    def __init__(
+        self,
+        config: Any,
+        ddb_resource: Any = None,
+        ddb_client: Any = None,
+    ):
         self.config = config
         self._lock = threading.Lock()
+        self._ddb_resource = ddb_resource
+        self._ddb_client = ddb_client
         self._local_path = os.path.join(
             os.path.dirname(__file__), ".demo_store.json"
         )
-        self._data: Dict[str, Any] = self._load_local()
+        self._data: Dict[str, Any] = (
+            {} if self.config.is_aws_enabled else self._load_local()
+        )
+
+    def _get_table(self):
+        if self._ddb_resource is None:
+            import boto3  # type: ignore
+
+            self._ddb_resource = boto3.resource("dynamodb", region_name=self.config.aws_region)
+        return self._ddb_resource.Table(self.config.dynamodb_table)
+
+    def _get_client(self):
+        if self._ddb_client is not None:
+            return self._ddb_client
+        if self._ddb_resource is not None and getattr(self._ddb_resource, "meta", None):
+            client = getattr(self._ddb_resource.meta, "client", None)
+            if client is not None:
+                self._ddb_client = client
+                return self._ddb_client
+        import boto3  # type: ignore
+
+        self._ddb_client = boto3.client("dynamodb", region_name=self.config.aws_region)
+        return self._ddb_client
+
+    def _query_all(self, **kwargs: Any) -> List[Dict[str, Any]]:
+        table = self._get_table()
+        items: List[Dict[str, Any]] = []
+        last_key = None
+        while True:
+            params = dict(kwargs)
+            if last_key is not None:
+                params["ExclusiveStartKey"] = last_key
+            resp = table.query(**params)
+            items.extend(resp.get("Items", []))
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+        return items
+
+    def _scan_all(self, **kwargs: Any) -> List[Dict[str, Any]]:
+        table = self._get_table()
+        items: List[Dict[str, Any]] = []
+        last_key = None
+        while True:
+            params = dict(kwargs)
+            if last_key is not None:
+                params["ExclusiveStartKey"] = last_key
+            resp = table.scan(**params)
+            items.extend(resp.get("Items", []))
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+        return items
+
+    @staticmethod
+    def _build_ddb_item(entity: Dict[str, Any], sk_prefix: str) -> Dict[str, Any]:
+        item = _to_ddb_value(dict(entity))
+        household_id = entity["householdId"] if sk_prefix != "META" else entity["id"]
+        item["PK"] = f"HOUSEHOLD#{household_id}"
+        item["SK"] = "META" if sk_prefix == "META" else f"{sk_prefix}#{entity['id']}"
+
+        if sk_prefix == "MEMBER" and entity.get("cognitoSub"):
+            item["GSI1PK"] = f"USER#{entity['cognitoSub']}"
+            item["GSI1SK"] = f"HOUSEHOLD#{household_id}"
+
+        if sk_prefix == "META" and entity.get("inviteCode"):
+            item["GSI2PK"] = f"INVITE#{entity['inviteCode'].strip().upper()}"
+            item["GSI2SK"] = f"HOUSEHOLD#{household_id}"
+
+        return item
 
     def _load_local(self) -> Dict[str, Any]:
         if os.path.exists(self._local_path):
@@ -363,8 +572,7 @@ class HouseholdRepository:
                     return json.load(f)
             except Exception:
                 pass
-        data = build_seed_data()
-        return data
+        return build_seed_data()
 
     def _save_local(self) -> None:
         try:
@@ -390,19 +598,20 @@ class HouseholdRepository:
                 "groceries": [g for g in self._data["groceries"] if g["householdId"] == household_id],
                 "bills": [b for b in self._data["bills"] if b["householdId"] == household_id],
                 "festivePlans": [f for f in self._data["festivePlans"] if f["householdId"] == household_id],
-                "notifications": [n for n in self._data["notifications"] if n["householdId"] == household_id],
-                "integrations": [i for i in self._data["integrations"] if i["householdId"] == household_id],
-                "reviewQueue": [r for r in self._data["reviewQueue"] if r["householdId"] == household_id],
+                "notifications": [n for n in self._data.get("notifications", []) if n["householdId"] == household_id],
+                "integrations": [i for i in self._data.get("integrations", []) if i["householdId"] == household_id],
+                "reviewQueue": [r for r in self._data.get("reviewQueue", []) if r["householdId"] == household_id],
+                "personalSchedules": [
+                    s for s in self._data.get("personalSchedules", []) if s["householdId"] == household_id
+                ],
             }
 
     def _get_dynamodb_bundle(self, household_id: str) -> Dict[str, Any]:
-        import boto3  # type: ignore
         from boto3.dynamodb.conditions import Key  # type: ignore
 
-        ddb = boto3.resource("dynamodb", region_name=self.config.aws_region)
-        table = ddb.Table(self.config.dynamodb_table)
-        resp = table.query(KeyConditionExpression=Key("PK").eq(f"HOUSEHOLD#{household_id}"))
-        items = resp.get("Items", [])
+        items = self._query_all(
+            KeyConditionExpression=Key("PK").eq(f"HOUSEHOLD#{household_id}")
+        )
         bundle: Dict[str, Any] = {
             "household": None,
             "households": [],
@@ -416,6 +625,7 @@ class HouseholdRepository:
             "notifications": [],
             "integrations": [],
             "reviewQueue": [],
+            "personalSchedules": [],
         }
         entity_map = {
             "MEMBER": "members",
@@ -428,28 +638,72 @@ class HouseholdRepository:
             "NOTIFICATION": "notifications",
             "INTEGRATION": "integrations",
             "REVIEW": "reviewQueue",
+            "SCHEDULE": "personalSchedules",
         }
-        for item in items:
-            sk = item.get("SK", "")
+        for raw_item in items:
+            sk = raw_item.get("SK", "")
+            clean = _strip_ddb_keys(raw_item)
             if sk == "META":
-                bundle["household"] = item
-                bundle["households"] = [item]
+                bundle["household"] = clean
+                bundle["households"] = [clean]
             else:
                 prefix = sk.split("#", 1)[0]
                 key = entity_map.get(prefix)
                 if key:
-                    bundle[key].append(item)
+                    bundle[key].append(clean)
         return bundle
+
+    def get_user_memberships(self, cognito_sub: str) -> List[Dict[str, Any]]:
+        if not cognito_sub:
+            return []
+        if self.config.is_aws_enabled:
+            from boto3.dynamodb.conditions import Key  # type: ignore
+
+            items = self._query_all(
+                IndexName="GSI1",
+                KeyConditionExpression=Key("GSI1PK").eq(f"USER#{cognito_sub}"),
+            )
+            return [_strip_ddb_keys(i) for i in items]
+
+        with self._lock:
+            return [
+                dict(m)
+                for m in self._data.get("members", [])
+                if m.get("cognitoSub") == cognito_sub or m.get("id") == cognito_sub
+            ]
+
+    def get_household_member_by_sub(
+        self, household_id: str, cognito_sub: str
+    ) -> Optional[Dict[str, Any]]:
+        if not cognito_sub:
+            return None
+        if self.config.is_aws_enabled:
+            from boto3.dynamodb.conditions import Key  # type: ignore
+
+            items = self._query_all(
+                IndexName="GSI1",
+                KeyConditionExpression=(
+                    Key("GSI1PK").eq(f"USER#{cognito_sub}")
+                    & Key("GSI1SK").eq(f"HOUSEHOLD#{household_id}")
+                ),
+            )
+            return _strip_ddb_keys(items[0]) if items else None
+
+        with self._lock:
+            return next(
+                (
+                    dict(m)
+                    for m in self._data.get("members", [])
+                    if m.get("householdId") == household_id
+                    and (m.get("cognitoSub") == cognito_sub or m.get("id") == cognito_sub)
+                ),
+                None,
+            )
 
     def put_entity(self, collection: str, entity: Dict[str, Any], sk_prefix: str) -> Dict[str, Any]:
         if self.config.is_aws_enabled:
-            import boto3  # type: ignore
-
-            ddb = boto3.resource("dynamodb", region_name=self.config.aws_region)
-            table = ddb.Table(self.config.dynamodb_table)
-            item = dict(entity)
-            item["PK"] = f"HOUSEHOLD#{entity['householdId']}"
-            item["SK"] = f"{sk_prefix}#{entity['id']}"
+            table = self._get_table()
+            item = self._build_ddb_item(entity, sk_prefix)
             table.put_item(Item=item)
             return entity
 
@@ -463,8 +717,63 @@ class HouseholdRepository:
             self._save_local()
             return entity
 
+    def get_entity(
+        self, collection: str, household_id: str, entity_id: str, sk_prefix: str
+    ) -> Optional[Dict[str, Any]]:
+        if self.config.is_aws_enabled:
+            table = self._get_table()
+            resp = table.get_item(
+                Key={"PK": f"HOUSEHOLD#{household_id}", "SK": f"{sk_prefix}#{entity_id}"}
+            )
+            raw = resp.get("Item")
+            return _strip_ddb_keys(raw) if raw else None
+
+        with self._lock:
+            return next(
+                (
+                    dict(x)
+                    for x in self._data.get(collection, [])
+                    if x.get("id") == entity_id and x.get("householdId") == household_id
+                ),
+                None,
+            )
+
+    def delete_entity(
+        self, collection: str, household_id: str, entity_id: str, sk_prefix: str
+    ) -> bool:
+        if self.config.is_aws_enabled:
+            table = self._get_table()
+            table.delete_item(
+                Key={"PK": f"HOUSEHOLD#{household_id}", "SK": f"{sk_prefix}#{entity_id}"}
+            )
+            return True
+
+        with self._lock:
+            items = self._data.get(collection, [])
+            remaining = [
+                x
+                for x in items
+                if not (x.get("id") == entity_id and x.get("householdId") == household_id)
+            ]
+            deleted = len(remaining) != len(items)
+            if deleted:
+                self._data[collection] = remaining
+                self._save_local()
+            return deleted
+
     def find_household_by_invite(self, invite_code: str) -> Optional[Dict[str, Any]]:
         code = invite_code.strip().upper()
+        if not code:
+            return None
+        if self.config.is_aws_enabled:
+            from boto3.dynamodb.conditions import Key  # type: ignore
+
+            items = self._query_all(
+                IndexName="GSI2",
+                KeyConditionExpression=Key("GSI2PK").eq(f"INVITE#{code}"),
+            )
+            return _strip_ddb_keys(items[0]) if items else None
+
         with self._lock:
             return next(
                 (h for h in self._data["households"] if h["inviteCode"].upper() == code),
@@ -472,19 +781,86 @@ class HouseholdRepository:
             )
 
     def create_household(self, household: Dict[str, Any], founder: Dict[str, Any]) -> Dict[str, Any]:
+        if self.config.is_aws_enabled:
+            table = self._get_table()
+            hh_item = self._build_ddb_item(household, "META")
+            founder_item = self._build_ddb_item(founder, "MEMBER")
+
+            table.put_item(
+                Item=hh_item,
+                ConditionExpression="attribute_not_exists(PK) AND attribute_not_exists(SK)",
+            )
+
+            try:
+                cognito_sub = founder.get("cognitoSub")
+                if cognito_sub and self.get_household_member_by_sub(household["id"], cognito_sub):
+                    raise DuplicateMembershipError(
+                        "User is already a member of this household."
+                    )
+
+                table.put_item(
+                    Item=founder_item,
+                    ConditionExpression="attribute_not_exists(PK) AND attribute_not_exists(SK)",
+                )
+            except Exception:
+                try:
+                    table.delete_item(
+                        Key={"PK": hh_item["PK"], "SK": hh_item["SK"]}
+                    )
+                except Exception:
+                    pass
+                raise
+
+            return {"household": household, "member": founder}
+
         with self._lock:
             self._data["households"].append(household)
             self._data["members"].append(founder)
             self._save_local()
             return {"household": household, "member": founder}
 
+    def join_household_member(
+        self, household_id: str, member: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        cognito_sub = member.get("cognitoSub")
+        if cognito_sub:
+            existing = self.get_household_member_by_sub(household_id, cognito_sub)
+            if existing:
+                raise DuplicateMembershipError(
+                    "User is already a member of this household."
+                )
+        return self.put_entity("members", member, "MEMBER")
+
     def list_all_members(self) -> List[Dict[str, Any]]:
+        if self.config.is_aws_enabled:
+            from boto3.dynamodb.conditions import Attr  # type: ignore
+
+            items = self._scan_all(
+                FilterExpression=Attr("SK").begins_with("MEMBER#")
+            )
+            return [_strip_ddb_keys(i) for i in items]
+
         with self._lock:
             return list(self._data.get("members", []))
 
     def record_unverified_whatsapp_sender(
         self, sender_phone: str, message_id: str, timestamp: str
     ) -> None:
+        if self.config.is_aws_enabled:
+            table = self._get_table()
+            table.put_item(
+                Item=_to_ddb_value(
+                    {
+                        "PK": "UNVERIFIED_WHATSAPP",
+                        "SK": f"MSG#{message_id}",
+                        "senderPhone": sender_phone,
+                        "messageId": message_id,
+                        "timestamp": timestamp,
+                    }
+                )
+            )
+            return
+
         with self._lock:
             items = self._data.setdefault("unverifiedWhatsappSenders", [])
             items.append(

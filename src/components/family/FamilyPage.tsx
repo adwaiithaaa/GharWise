@@ -13,6 +13,8 @@ export const FamilyPage: React.FC = () => {
     currentUser,
     members,
     visibleEvents,
+    visiblePersonalSchedules,
+    openMySchedule,
     inviteMember,
     updateMemberRole,
     updateMemberVisibility,
@@ -75,7 +77,13 @@ export const FamilyPage: React.FC = () => {
         {/* Members List */}
         <div className="lg:col-span-8 space-y-4">
           {members.map((m) => {
-            const avail = getMemberAvailabilityStatus(m, visibleEvents, today, currentHHMM);
+            const avail = getMemberAvailabilityStatus(
+              m,
+              visibleEvents,
+              visiblePersonalSchedules,
+              today,
+              currentHHMM
+            );
             const canEditVisibility = m.id === currentUser.id || can('manage_roles');
 
             return (
@@ -103,9 +111,29 @@ export const FamilyPage: React.FC = () => {
                       {m.id === currentUser.id && <StatusBadge label="You" tone="amber" />}
                     </div>
                     <p className="text-xs text-[#6A7970] mt-0.5">{m.email}</p>
-                    <p className="text-xs font-medium text-[#236B45] mt-1">
-                      {avail.status} — {avail.detail}
-                    </p>
+                    <div className="flex flex-wrap items-center gap-2 mt-1.5">
+                      <StatusBadge
+                        label={avail.status}
+                        tone={
+                          avail.status === 'Available'
+                            ? 'green'
+                            : avail.status === 'Busy'
+                            ? 'rose'
+                            : 'neutral'
+                        }
+                        dot
+                      />
+                      <span className="text-xs font-medium text-[#54645B]">{avail.detail}</span>
+                      {m.id === currentUser.id && (
+                        <button
+                          type="button"
+                          onClick={openMySchedule}
+                          className="text-xs font-bold text-[#236B45] hover:underline"
+                        >
+                          Manage My Schedule →
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
 

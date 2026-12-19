@@ -7,7 +7,6 @@ import {
   CheckSquare,
   ShoppingCart,
   FileText,
-  PartyPopper,
   Users,
   Settings,
   X,
@@ -21,15 +20,15 @@ const NAV_ITEMS: Array<{
   label: string;
   icon: React.FC<{ className?: string }>;
   badgeKey?: 'tasks' | 'suggestions' | 'review';
+  featured?: boolean;
 }> = [
   { id: 'home', label: 'Home', icon: Home },
+  { id: 'assistant', label: 'AI Coordinator', icon: Sparkles, badgeKey: 'suggestions', featured: true },
   { id: 'calendar', label: 'Calendar', icon: Calendar },
-  { id: 'assistant', label: 'AI Assistant', icon: Sparkles, badgeKey: 'suggestions' },
   { id: 'inbox', label: 'Inbox', icon: Inbox, badgeKey: 'review' },
   { id: 'tasks', label: 'Tasks', icon: CheckSquare, badgeKey: 'tasks' },
   { id: 'groceries', label: 'Groceries', icon: ShoppingCart },
   { id: 'bills', label: 'Bills & Documents', icon: FileText },
-  { id: 'events', label: 'Events & Festivals', icon: PartyPopper },
   { id: 'family', label: 'Family', icon: Users },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
@@ -83,6 +82,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
                 className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-all ${
                   active
                     ? 'bg-[#E5F2E9] text-[#1D5C3B] font-semibold shadow-sm border border-[#CCE4D4]'
+                    : item.featured
+                    ? 'bg-[#F2F8F4] text-[#1D5C3B] font-semibold border border-[#D8EBDF] hover:bg-[#E5F2E9]'
                     : 'text-[#4B5A51] hover:bg-[#F4EFE3] hover:text-[#1E2B24]'
                 }`}
               >

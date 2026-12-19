@@ -2,7 +2,7 @@
 
 > **"A more organised, happier home."**
 
-GharWise is an intelligent household coordination platform built with **React + TypeScript + Tailwind CSS + Recharts** on the frontend and an **AWS-ready Python backend** (`Lambda`, `API Gateway`, `DynamoDB`, `S3`, `Cognito`, `Bedrock`, `Textract`, `EventBridge`, `SNS`).
+GharWise is an intelligent household coordination platform built with **React + TypeScript + Tailwind CSS + Recharts** on the frontend and an **AWS-ready Python backend** (`Lambda`, `API Gateway`, `DynamoDB`, `S3`, `Cognito`, `Bedrock`, `EventBridge`, `SNS`).
 
 When AWS credentials are unavailable, GharWise runs cleanly in **clearly labeled Demo Mode** with realistic household data, deterministic scheduling & conflict detection, and local persistence.
 
@@ -25,7 +25,7 @@ When AWS credentials are unavailable, GharWise runs cleanly in **clearly labeled
    - **Tasks**: Pending, Overdue, and Completed views, explicit assignment acceptance, AI-assisted allocation.
    - **Festive & Event Planner**: Diwali, Lohri, Eid, Christmas, Birthdays, Anniversaries with checklist & grocery generation and Recharts progress tracking.
    - **Groceries**: Categorised shared lists, voice/text quick parser, recurring staples, duplicate-item prevention.
-   - **Bills & Documents**: S3-backed upload flow, Amazon Textract (or clearly labeled local fallback) metadata extraction, Recharts spend breakdown.
+   - **Bills & Documents**: S3-backed upload flow, open-source document OCR (`pypdf` for digital PDFs + Tesseract OCR for images/scanned PDFs, or clearly labeled local fallback in demo mode), Recharts spend breakdown.
    - **Gmail & WhatsApp Business Review Queue**: Minimum-permission OAuth & forwarded-message webhook architecture requiring user confirmation before adding to household records.
 
 ---
@@ -44,7 +44,7 @@ GharWise/
 │   ├── permissions.py           # Server-side RBAC, household isolation, visibility filtering
 │   ├── coordinator.py           # Amazon Bedrock + deterministic conflict/availability engine
 │   ├── repository.py            # DynamoDB single-table store + local JSON demo fallback
-│   ├── integrations.py          # S3/Textract, EventBridge/SNS, Gmail & WhatsApp webhook helpers
+│   ├── integrations.py          # S3/Open-Source OCR, EventBridge/SNS, Gmail & WhatsApp webhook helpers
 │   ├── lambda_handler.py        # AWS Lambda & API Gateway router
 │   ├── local_server.py          # Zero-dependency local Python HTTP server (port 8000)
 │   └── tests/

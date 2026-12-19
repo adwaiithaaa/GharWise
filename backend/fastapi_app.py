@@ -3,7 +3,7 @@
 import logging
 import os
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
@@ -12,7 +12,13 @@ from fastapi.responses import PlainTextResponse, RedirectResponse
 from pydantic import BaseModel
 
 from .config import load_config
-from .coordinator import coordinate_natural_language, detect_conflicts
+from .coordinator import (
+    build_household_availability_overview,
+    coordinate_natural_language,
+    detect_conflicts,
+    validate_grocery_payload,
+    validate_schedule_payload,
+)
 from .gmail_service import (
     GmailAuthError,
     build_gmail_auth_url,
@@ -23,10 +29,21 @@ from .gmail_service import (
     sync_gmail_messages,
 )
 from .inbox_pipeline import confirm_inbox_item
-from .integrations import dispatch_notification, extract_bill_metadata
+from .integrations import (
+    BillIntegrationError,
+    build_monthly_bills_breakdown,
+    create_bill_presigned_download,
+    create_bill_presigned_upload,
+    delete_s3_bill_object,
+    dispatch_notification,
+    extract_bill_from_s3_ocr,
+    extract_bill_metadata,
+    save_or_dedupe_bill,
+)
 from .permissions import (
     PermissionError as GharPermissionError,
     filter_event_for_viewer,
+    filter_schedule_for_viewer,
     require_household_member,
     require_permission,
 )
@@ -150,9 +167,191 @@ def get_workspace(
         for ev in (filter_event_for_viewer(e, viewer, members_by_id) for e in bundle["events"])
         if ev is not None
     ]
+    bundle["personalSchedules"] = [
+        sc
+        for sc in (
+            filter_schedule_for_viewer(s, viewer, members_by_id)
+            for s in bundle.get("personalSchedules", [])
+        )
+        if sc is not None
+    ]
     bundle["gmailStatus"] = get_gmail_status(_REPO, _TOKEN_STORE, _CONFIG, x_household_id, x_demo_user_id)
     bundle["whatsappStatus"] = get_whatsapp_status(_REPO, _CONFIG, x_household_id)
     return bundle
+
+
+@app.get("/api/schedules")
+def list_schedules(
+    memberId: Optional[str] = Query(default=None),
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    members_by_id = {m["id"]: m for m in bundle["members"]}
+    items = []
+    for s in bundle.get("personalSchedules", []):
+        if memberId and s.get("memberId") != memberId:
+            continue
+        filtered = filter_schedule_for_viewer(s, viewer, members_by_id)
+        if filtered is not None:
+            items.append(filtered)
+    return {"schedules": items}
+
+
+@app.get("/api/availability")
+def get_availability_overview(
+    date: Optional[str] = Query(default=None),
+    startTime: str = Query(default="09:00"),
+    endTime: str = Query(default="10:00"),
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    import re as _re
+
+    q_date = (date or datetime.now().strftime("%Y-%m-%d")).strip()
+    try:
+        datetime.strptime(q_date, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date parameter. Expected YYYY-MM-DD.")
+    if not _re.match(r"^\d{2}:\d{2}$", startTime) or not _re.match(r"^\d{2}:\d{2}$", endTime) or startTime == endTime:
+        raise HTTPException(status_code=400, detail="startTime and endTime must be distinct HH:MM times.")
+
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    members_by_id = {m["id"]: m for m in bundle["members"]}
+    visible_events = [
+        ev
+        for ev in (filter_event_for_viewer(e, viewer, members_by_id) for e in bundle["events"])
+        if ev is not None
+    ]
+    visible_schedules = [
+        sc
+        for sc in (
+            filter_schedule_for_viewer(s, viewer, members_by_id)
+            for s in bundle.get("personalSchedules", [])
+        )
+        if sc is not None
+    ]
+    return build_household_availability_overview(
+        bundle["members"],
+        visible_events,
+        visible_schedules,
+        q_date,
+        startTime,
+        endTime,
+        travel_buffer_mins=0,
+    )
+
+
+@app.post("/api/schedules", status_code=201)
+async def create_schedule(
+    request: Request,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    _require_perm(viewer, "manage_own_schedule")
+    body = await request.json()
+    if body.get("memberId") and body.get("memberId") != viewer["id"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: you can only create personal schedule entries for yourself.",
+        )
+    normalized, err = validate_schedule_payload(body)
+    if err or not normalized:
+        raise HTTPException(status_code=400, detail=err or "Invalid schedule data.")
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    entry = {
+        "id": f"sched-{uuid.uuid4().hex[:8]}",
+        "householdId": x_household_id,
+        "memberId": viewer["id"],
+        "createdAt": now_iso,
+        "updatedAt": now_iso,
+        **normalized,
+    }
+    conflicts = detect_conflicts(
+        bundle["events"],
+        viewer["id"],
+        entry["date"],
+        entry["startTime"],
+        entry["endTime"],
+        travel_buffer_mins=0,
+        personal_schedules=bundle.get("personalSchedules", []),
+    )
+    _REPO.put_entity("personalSchedules", entry, "SCHEDULE")
+    return {"schedule": entry, "conflicts": conflicts}
+
+
+@app.patch("/api/schedules/{schedule_id}")
+@app.put("/api/schedules/{schedule_id}")
+async def update_schedule(
+    schedule_id: str,
+    request: Request,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    _require_perm(viewer, "manage_own_schedule")
+    existing = next(
+        (s for s in bundle.get("personalSchedules", []) if s.get("id") == schedule_id),
+        None,
+    )
+    if not existing:
+        raise HTTPException(status_code=404, detail="Personal schedule entry not found.")
+    if existing.get("memberId") != viewer["id"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: you can only modify your own personal schedule entries.",
+        )
+    body = await request.json()
+    if body.get("memberId") and body.get("memberId") != viewer["id"]:
+        raise HTTPException(status_code=403, detail="Cannot reassign schedule ownership.")
+    normalized, err = validate_schedule_payload(body, existing=existing)
+    if err or not normalized:
+        raise HTTPException(status_code=400, detail=err or "Invalid schedule data.")
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    updated = {
+        "id": existing["id"],
+        "householdId": x_household_id,
+        "memberId": viewer["id"],
+        "createdAt": existing.get("createdAt", now_iso),
+        "updatedAt": now_iso,
+        **normalized,
+    }
+    conflicts = detect_conflicts(
+        bundle["events"],
+        viewer["id"],
+        updated["date"],
+        updated["startTime"],
+        updated["endTime"],
+        travel_buffer_mins=0,
+        personal_schedules=bundle.get("personalSchedules", []),
+        exclude_schedule_id=schedule_id,
+    )
+    _REPO.put_entity("personalSchedules", updated, "SCHEDULE")
+    return {"schedule": updated, "conflicts": conflicts}
+
+
+@app.delete("/api/schedules/{schedule_id}")
+def delete_schedule(
+    schedule_id: str,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    _require_perm(viewer, "manage_own_schedule")
+    existing = next(
+        (s for s in bundle.get("personalSchedules", []) if s.get("id") == schedule_id),
+        None,
+    )
+    if not existing:
+        raise HTTPException(status_code=404, detail="Personal schedule entry not found.")
+    if existing.get("memberId") != viewer["id"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: you can only delete your own personal schedule entries.",
+        )
+    _REPO.delete_entity("personalSchedules", x_household_id, schedule_id, "SCHEDULE")
+    return {"deleted": True, "id": schedule_id}
 
 
 @app.post("/api/ai/coordinate")
@@ -179,7 +378,12 @@ def create_event(
     _require_perm(viewer, "create_event")
     target_member = payload.memberId or viewer["id"]
     conflicts = detect_conflicts(
-        bundle["events"], target_member, payload.date, payload.startTime, payload.endTime
+        bundle["events"],
+        target_member,
+        payload.date,
+        payload.startTime,
+        payload.endTime,
+        personal_schedules=bundle.get("personalSchedules", []),
     )
     new_event = {
         "id": f"evt-{uuid.uuid4().hex[:8]}",
@@ -224,6 +428,340 @@ def create_task(
     }
     _REPO.put_entity("tasks", task, "TASK")
     return {"task": task}
+
+
+@app.get("/api/groceries")
+def list_groceries(
+    category: Optional[str] = Query(default=None),
+    purchased: Optional[str] = Query(default=None),
+    assignedToId: Optional[str] = Query(default=None),
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    _require_perm(viewer, "manage_groceries")
+    items = list(bundle.get("groceries", []))
+    if category and category.lower() != "all":
+        items = [g for g in items if g.get("category") == category]
+    if purchased and purchased.lower() in ("true", "false"):
+        want = purchased.lower() == "true"
+        items = [g for g in items if bool(g.get("purchased", False)) is want]
+    if assignedToId and assignedToId.lower() != "all":
+        if assignedToId.lower() == "unassigned":
+            items = [g for g in items if not g.get("assignedToId")]
+        else:
+            items = [g for g in items if g.get("assignedToId") == assignedToId]
+    return {"groceries": items}
+
+
+@app.post("/api/groceries", status_code=201)
+async def create_grocery(
+    request: Request,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    from fastapi.responses import JSONResponse
+
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    _require_perm(viewer, "manage_groceries")
+    body = await request.json()
+    normalized, err = validate_grocery_payload(body, bundle["members"])
+    if err or not normalized:
+        raise HTTPException(status_code=400, detail=err or "Invalid grocery item data.")
+
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    allow_merge = bool(body.get("mergeDuplicates", True))
+    existing_match = (
+        next(
+            (
+                g
+                for g in bundle.get("groceries", [])
+                if (g.get("name") or "").strip().lower() == normalized["name"].lower()
+            ),
+            None,
+        )
+        if allow_merge
+        else None
+    )
+    if existing_match:
+        merged_item = {
+            **existing_match,
+            "quantity": normalized["quantity"] or existing_match.get("quantity", "1"),
+            "unit": normalized["unit"] if body.get("unit") is not None else existing_match.get("unit", ""),
+            "category": normalized["category"] if body.get("category") else existing_match.get("category", "Pantry"),
+            "priority": normalized["priority"] if body.get("priority") else existing_match.get("priority", "Medium"),
+            "assignedToId": normalized["assignedToId"] if "assignedToId" in body else existing_match.get("assignedToId"),
+            "notes": normalized["notes"] or existing_match.get("notes", ""),
+            "recurring": normalized["recurring"] if "recurring" in body else bool(existing_match.get("recurring", False)),
+            "purchased": False,
+            "updatedAt": now_iso,
+        }
+        _REPO.put_entity("groceries", merged_item, "GROCERY")
+        return JSONResponse(status_code=200, content={"grocery": merged_item, "duplicateMerged": True})
+
+    new_grocery = {
+        "id": f"grc-{uuid.uuid4().hex[:8]}",
+        "householdId": x_household_id,
+        **normalized,
+        "addedById": viewer["id"],
+        "createdById": viewer["id"],
+        "createdAt": now_iso,
+        "updatedAt": now_iso,
+    }
+    _REPO.put_entity("groceries", new_grocery, "GROCERY")
+    return {"grocery": new_grocery, "duplicateMerged": False}
+
+
+@app.patch("/api/groceries/{grocery_id}")
+@app.put("/api/groceries/{grocery_id}")
+async def update_grocery(
+    grocery_id: str,
+    request: Request,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    _require_perm(viewer, "manage_groceries")
+    existing = next(
+        (g for g in bundle.get("groceries", []) if g.get("id") == grocery_id),
+        None,
+    )
+    if not existing:
+        raise HTTPException(status_code=404, detail="Grocery item not found in household.")
+    body = await request.json()
+    normalized, err = validate_grocery_payload(body, bundle["members"], existing=existing)
+    if err or not normalized:
+        raise HTTPException(status_code=400, detail=err or "Invalid grocery update data.")
+
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    updated = {
+        "id": existing["id"],
+        "householdId": x_household_id,
+        **normalized,
+        "addedById": existing.get("addedById") or existing.get("createdById") or viewer["id"],
+        "createdById": existing.get("createdById") or existing.get("addedById") or viewer["id"],
+        "createdAt": existing.get("createdAt", now_iso),
+        "updatedAt": now_iso,
+    }
+    _REPO.put_entity("groceries", updated, "GROCERY")
+    return {"grocery": updated}
+
+
+@app.delete("/api/groceries/{grocery_id}")
+def delete_grocery(
+    grocery_id: str,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    _require_perm(viewer, "manage_groceries")
+    existing = next(
+        (g for g in bundle.get("groceries", []) if g.get("id") == grocery_id),
+        None,
+    )
+    if not existing:
+        raise HTTPException(status_code=404, detail="Grocery item not found in household.")
+    _REPO.delete_entity("groceries", x_household_id, grocery_id, "GROCERY")
+    return {"deleted": True, "id": grocery_id}
+
+
+@app.get("/api/bills")
+def list_bills(
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    _require_perm(viewer, "manage_bills")
+    household_bills = sorted(
+        list(bundle.get("bills", [])),
+        key=lambda b: (b.get("uploadedAt") or b.get("createdAt") or b.get("dueDate") or ""),
+        reverse=True,
+    )
+    return {
+        "bills": household_bills,
+        "breakdown": build_monthly_bills_breakdown(household_bills),
+    }
+
+
+@app.post("/api/bills/upload-url")
+async def bill_upload_url(
+    request: Request,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    _, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    _require_perm(viewer, "manage_bills")
+    body = await request.json()
+    filename = (body.get("filename") or "").strip()
+    if not filename:
+        raise HTTPException(status_code=400, detail="Document filename is required.")
+    raw_size = body.get("fileSize")
+    file_size = int(raw_size) if raw_size is not None else None
+    try:
+        return create_bill_presigned_upload(
+            x_household_id,
+            filename=filename,
+            content_type=body.get("contentType"),
+            config=_CONFIG,
+            file_size=file_size,
+        )
+    except BillIntegrationError as err:
+        raise HTTPException(status_code=err.status_code, detail=str(err))
+
+
+@app.post("/api/bills/process", status_code=201)
+async def process_bill_document(
+    request: Request,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    from fastapi.responses import JSONResponse
+
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    _require_perm(viewer, "manage_bills")
+    body = await request.json()
+    s3_key = (body.get("s3Key") or "").strip()
+    filename = (body.get("filename") or "").strip() or (s3_key.rsplit("/", 1)[-1] if s3_key else "")
+    if not s3_key or not filename:
+        raise HTTPException(status_code=400, detail="s3Key and filename are required.")
+
+    try:
+        extracted = extract_bill_from_s3_ocr(
+            household_id=x_household_id,
+            s3_key=s3_key,
+            filename=filename,
+            config=_CONFIG,
+            content_type=body.get("contentType"),
+        )
+    except BillIntegrationError as err:
+        raise HTTPException(status_code=err.status_code, detail=str(err))
+
+    now_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    title = (body.get("title") or "").strip() or (
+        f"{extracted['provider']} {extracted['billType']} Bill"
+        if extracted.get("provider")
+        else f"{extracted['billType']} Bill"
+    )
+    bill_id = (body.get("billId") or "").strip() or f"bil-{uuid.uuid4().hex[:8]}"
+    recurring = bool(body.get("recurring", False))
+    candidate = {
+        "id": bill_id,
+        "householdId": x_household_id,
+        "title": title,
+        "provider": extracted.get("provider", ""),
+        "currency": extracted.get("currency") or "",
+        "category": extracted["billType"],
+        "amount": extracted["amount"],
+        "dueDate": extracted["dueDate"],
+        "billingDate": extracted.get("billingDate", ""),
+        "status": "Upcoming",
+        "recurring": recurring,
+        "s3Key": extracted["s3Key"],
+        "contentType": extracted.get("contentType", ""),
+        "fileSize": extracted.get("s3ObjectSize"),
+        "extractionMethod": extracted["extractionMethod"],
+        "uploadedAt": now_date,
+        "createdById": viewer["id"],
+    }
+    saved_bill, deduped = save_or_dedupe_bill(
+        _REPO, x_household_id, bundle.get("bills", []), candidate
+    )
+    updated_bills = [b for b in bundle.get("bills", []) if b.get("id") != saved_bill["id"]]
+    updated_bills.insert(0, saved_bill)
+    return JSONResponse(
+        status_code=200 if deduped else 201,
+        content={
+            "bill": saved_bill,
+            "duplicateMerged": deduped,
+            "breakdown": build_monthly_bills_breakdown(updated_bills),
+        },
+    )
+
+
+@app.get("/api/bills/{bill_id}/download-url")
+def bill_download_url(
+    bill_id: str,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    _require_perm(viewer, "manage_bills")
+    existing = next((b for b in bundle.get("bills", []) if b.get("id") == bill_id), None)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Bill document not found in household.")
+    try:
+        return create_bill_presigned_download(x_household_id, existing.get("s3Key", ""), _CONFIG)
+    except BillIntegrationError as err:
+        raise HTTPException(status_code=err.status_code, detail=str(err))
+
+
+@app.patch("/api/bills/{bill_id}")
+@app.put("/api/bills/{bill_id}")
+async def update_bill(
+    bill_id: str,
+    request: Request,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    _require_perm(viewer, "manage_bills")
+    existing = next((b for b in bundle.get("bills", []) if b.get("id") == bill_id), None)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Bill document not found in household.")
+    body = await request.json()
+    updated_bill = dict(existing)
+    if "status" in body and body["status"] in ("Upcoming", "Paid", "Overdue"):
+        updated_bill["status"] = body["status"]
+    if "title" in body and str(body["title"]).strip():
+        updated_bill["title"] = str(body["title"]).strip()[:140]
+    if "recurring" in body:
+        updated_bill["recurring"] = bool(body["recurring"])
+    if "dueDate" in body and str(body["dueDate"]).strip():
+        updated_bill["dueDate"] = str(body["dueDate"]).strip()
+    if "amount" in body and body["amount"] is not None:
+        updated_bill["amount"] = round(float(body["amount"]), 2)
+    updated_bill["updatedAt"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    _REPO.put_entity("bills", updated_bill, "BILL")
+    updated_bills = [
+        updated_bill if b.get("id") == bill_id else b for b in bundle.get("bills", [])
+    ]
+    return {
+        "bill": updated_bill,
+        "breakdown": build_monthly_bills_breakdown(updated_bills),
+    }
+
+
+@app.delete("/api/bills/{bill_id}")
+def delete_bill(
+    bill_id: str,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    _require_perm(viewer, "manage_bills")
+    existing = next((b for b in bundle.get("bills", []) if b.get("id") == bill_id), None)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Bill document not found in household.")
+    if existing.get("s3Key"):
+        delete_s3_bill_object(x_household_id, existing["s3Key"], _CONFIG)
+    _REPO.delete_entity("bills", x_household_id, bill_id, "BILL")
+    remaining = [b for b in bundle.get("bills", []) if b.get("id") != bill_id]
+    return {"deleted": True, "id": bill_id, "breakdown": build_monthly_bills_breakdown(remaining)}
+
+
+@app.post("/api/bills/extract")
+async def extract_bill_demo(
+    request: Request,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    _, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    _require_perm(viewer, "manage_bills")
+    body = await request.json()
+    try:
+        return extract_bill_metadata(body.get("filename", "bill.pdf"), body.get("rawText", ""), _CONFIG)
+    except BillIntegrationError as err:
+        raise HTTPException(status_code=err.status_code, detail=str(err))
 
 
 # ==============================================================================

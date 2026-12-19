@@ -2,15 +2,106 @@ export type HouseholdRole = 'Admin' | 'Parent' | 'Member' | 'Child';
 
 export type ScheduleVisibility = 'full' | 'busy_only' | 'parents_only' | 'private';
 
+export type WeekdayCode = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';
+
+export type PersonalScheduleCategory = 'College' | 'Work' | 'Classes' | 'Personal' | 'Other';
+
+export type ScheduleEntryType = 'busy' | 'available';
+
+export interface PersonalScheduleEntry {
+  id: string;
+  householdId: string;
+  memberId: string;
+  title: string;
+  category: PersonalScheduleCategory;
+  entryType: ScheduleEntryType;
+  date: string; // YYYY-MM-DD (single date, or anchor/startDate when recurring)
+  startTime: string; // HH:MM
+  endTime: string; // HH:MM (when endTime <= startTime, spans overnight to next day)
+  isRecurring: boolean;
+  weekdays: WeekdayCode[];
+  startDate: string; // YYYY-MM-DD
+  endDate?: string | null; // optional YYYY-MM-DD
+  visibility?: ScheduleVisibility;
+  notes?: string;
+  isRedacted?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface MemberAvailabilityStatus {
+  status: 'Available' | 'Busy' | 'Unknown';
+  detail: string;
+  source?: 'personal_schedule' | 'calendar_event' | 'none';
+}
+
+export interface DeclaredAvailabilityWindow {
+  id: string;
+  memberId: string;
+  title: string;
+  category: PersonalScheduleCategory | string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  isRecurring: boolean;
+  weekdays: WeekdayCode[];
+  startDate: string;
+  endDate?: string | null;
+  visibility?: ScheduleVisibility;
+  isRedacted?: boolean;
+  matchesQueriedDate: boolean;
+  coversQueriedWindow: boolean;
+  hasConflict: boolean;
+  overlappingConflicts: ConflictInfo[];
+}
+
+export interface BusyCommitmentItem {
+  id: string;
+  source: 'personal_schedule' | 'calendar_event';
+  memberId: string;
+  title: string;
+  category: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  isRecurring: boolean;
+  recurrence?: CalendarEvent['recurrence'];
+  weekdays: WeekdayCode[];
+  startDate: string;
+  endDate?: string | null;
+  visibility?: ScheduleVisibility;
+  isRedacted?: boolean;
+  overlapsQueriedWindow: boolean;
+}
+
+export interface MemberAvailabilityOverview {
+  memberId: string;
+  name: string;
+  displayName: string;
+  role: HouseholdRole;
+  status: 'Available' | 'Busy' | 'Unknown';
+  detail: string;
+  availableWindows: DeclaredAvailabilityWindow[];
+  busyCommitments: BusyCommitmentItem[];
+  queriedConflicts: ConflictInfo[];
+  hasWindowOverlapConflict: boolean;
+}
+
+export interface HouseholdAvailabilityOverview {
+  date: string;
+  startTime: string;
+  endTime: string;
+  members: MemberAvailabilityOverview[];
+}
+
 export type NavSection =
   | 'home'
-  | 'calendar'
   | 'assistant'
+  | 'calendar'
   | 'inbox'
   | 'tasks'
   | 'groceries'
   | 'bills'
-  | 'events'
   | 'family'
   | 'settings';
 
@@ -95,31 +186,72 @@ export interface AISuggestion {
   createdAt: string;
 }
 
+export type GroceryCategory =
+  | 'Dairy'
+  | 'Produce'
+  | 'Pantry'
+  | 'Festive'
+  | 'Household'
+  | 'Bakery'
+  | 'Beverages'
+  | 'Other';
+
+export type GroceryPriority = 'High' | 'Medium' | 'Low';
+
 export interface GroceryItem {
   id: string;
   householdId: string;
   name: string;
   quantity: string;
-  category: 'Dairy' | 'Produce' | 'Pantry' | 'Festive' | 'Household' | 'Bakery';
+  unit?: string;
+  category: GroceryCategory;
+  priority?: GroceryPriority;
   notes?: string;
   purchased: boolean;
   recurring: boolean;
+  assignedToId?: string | null;
   addedById: string;
+  createdById?: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface BillDocument {
   id: string;
   householdId: string;
   title: string;
+  provider?: string;
+  currency?: string;
   category: 'Electricity' | 'Internet' | 'Utilities' | 'Water' | 'Education' | 'Housing';
   amount: number;
   dueDate: string;
+  billingDate?: string;
   status: 'Upcoming' | 'Paid' | 'Overdue';
   recurring: boolean;
   s3Key: string;
+  contentType?: string;
+  fileSize?: number;
   extractionMethod: string;
   uploadedAt?: string;
   fileUrl?: string;
+  createdById?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface MonthlyBillsSummary {
+  month: string;
+  total: number;
+  paid: number;
+  upcoming: number;
+  count: number;
+}
+
+export interface BillsBreakdown {
+  months: MonthlyBillsSummary[];
+  categories: Array<{ category: string; amount: number }>;
+  upcomingTotal: number;
+  paidTotal: number;
 }
 
 export interface FestiveChecklistItem {

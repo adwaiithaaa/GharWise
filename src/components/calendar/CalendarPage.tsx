@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Bell,
   Calendar as CalendarIcon,
+  CalendarClock,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -15,13 +16,30 @@ import {
 import { useGharWise } from '../../context/GharWiseContext';
 import { getTodayISO } from '../../data/demoData';
 import { CalendarEvent } from '../../types';
-import { addDaysISO, detectConflicts, formatTime12h, toMinutes } from '../../services/coordinatorEngine';
+import {
+  addDaysISO,
+  detectConflicts,
+  eventOccursOnDate,
+  formatTime12h,
+  toMinutes,
+} from '../../services/coordinatorEngine';
 import { MemberAvatar } from '../common/Illustrations';
 import { StatusBadge } from '../common/StatusBadge';
 import { QuickEventModal } from '../dashboard/QuickModals';
+import { MyScheduleSection } from './MyScheduleSection';
 
 export const CalendarPage: React.FC = () => {
-  const { visibleEvents, allHouseholdEvents, members, deleteEvent, can } = useGharWise();
+  const {
+    visibleEvents,
+    allHouseholdEvents,
+    allHouseholdSchedules,
+    myPersonalSchedules,
+    calendarSection,
+    setCalendarSection,
+    members,
+    deleteEvent,
+    can,
+  } = useGharWise();
   const [viewMode, setViewMode] = useState<'day' | 'week' | 'month'>('week');
   const [selectedDate, setSelectedDate] = useState<string>(getTodayISO());
   const [filterMemberId, setFilterMemberId] = useState<string>('all');
@@ -70,17 +88,18 @@ export const CalendarPage: React.FC = () => {
     }
   };
 
-  const renderEventCard = (ev: CalendarEvent) => {
+  const renderEventCard = (ev: CalendarEvent, occurrenceDate: string = ev.date) => {
     const owner = members.find((m) => m.id === ev.memberId);
     const assignee = members.find((m) => m.id === ev.assignedToId);
     const conflicts = detectConflicts(
       allHouseholdEvents,
       ev.memberId,
-      ev.date,
+      occurrenceDate,
       ev.startTime,
       ev.endTime,
       10,
-      ev.id
+      ev.id,
+      allHouseholdSchedules
     );
 
     return (
@@ -168,8 +187,37 @@ export const CalendarPage: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          {can('create_event') && (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-xl bg-[#F3EDE0] p-1">
+            <button
+              type="button"
+              onClick={() => setCalendarSection('household')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                calendarSection === 'household'
+                  ? 'bg-white text-[#236B45] shadow-sm'
+                  : 'text-[#5E6E64]'
+              }`}
+            >
+              <CalendarIcon className="h-3.5 w-3.5" />
+              Household Calendar
+            </button>
+            <button
+              type="button"
+              onClick={() => setCalendarSection('my-schedule')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                calendarSection === 'my-schedule'
+                  ? 'bg-white text-[#236B45] shadow-sm'
+                  : 'text-[#5E6E64]'
+              }`}
+            >
+              <CalendarClock className="h-3.5 w-3.5" />
+              My Schedule
+              <span className="px-1.5 py-0.5 rounded-full bg-[#E6F2EA] text-[#1D5C3B] text-[10px]">
+                {myPersonalSchedules.length}
+              </span>
+            </button>
+          </div>
+          {calendarSection === 'household' && can('create_event') && (
             <button
               onClick={() => setCreateOpen(true)}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#236B45] text-white text-xs font-bold hover:bg-[#1C5537] shadow-sm"
@@ -180,6 +228,11 @@ export const CalendarPage: React.FC = () => {
           )}
         </div>
       </div>
+
+      {calendarSection === 'my-schedule' ? (
+        <MyScheduleSection />
+      ) : (
+        <>
 
       {/* Controls Bar */}
       <div className="rounded-2xl bg-white border border-[#EAE3D2] p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-card">
@@ -257,10 +310,10 @@ export const CalendarPage: React.FC = () => {
       {viewMode === 'day' && (
         <div className="space-y-3">
           {filteredEvents
-            .filter((e) => e.date === selectedDate)
+            .filter((e) => eventOccursOnDate(e, selectedDate))
             .sort((a, b) => toMinutes(a.startTime) - toMinutes(b.startTime))
-            .map(renderEventCard)}
-          {filteredEvents.filter((e) => e.date === selectedDate).length === 0 && (
+            .map((ev) => renderEventCard(ev, selectedDate))}
+          {filteredEvents.filter((e) => eventOccursOnDate(e, selectedDate)).length === 0 && (
             <div className="rounded-3xl bg-white border border-[#EAE3D2] p-10 text-center text-sm text-[#6A7970]">
               <CalendarIcon className="h-8 w-8 mx-auto mb-2 text-[#85C09D]" />
               No events scheduled on {selectedDate}.
@@ -274,7 +327,7 @@ export const CalendarPage: React.FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-7 gap-3">
           {weekDates.map((d) => {
             const dayEvents = filteredEvents
-              .filter((e) => e.date === d)
+              .filter((e) => eventOccursOnDate(e, d))
               .sort((a, b) => toMinutes(a.startTime) - toMinutes(b.startTime));
             const isToday = d === getTodayISO();
             const dt = new Date(`${d}T00:00:00`);
@@ -347,7 +400,7 @@ export const CalendarPage: React.FC = () => {
                 if (!cell.date) {
                   return <div key={idx} className="h-24 rounded-xl bg-[#FAF7EF]/40" />;
                 }
-                const cellEvents = filteredEvents.filter((e) => e.date === cell.date);
+                const cellEvents = filteredEvents.filter((e) => eventOccursOnDate(e, cell.date!));
                 const isToday = cell.date === getTodayISO();
                 return (
                   <button
@@ -402,6 +455,8 @@ export const CalendarPage: React.FC = () => {
       </div>
 
       <QuickEventModal open={createOpen} onClose={() => setCreateOpen(false)} />
+        </>
+      )}
     </div>
   );
 };

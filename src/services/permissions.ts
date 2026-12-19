@@ -1,4 +1,4 @@
-import { CalendarEvent, HouseholdMember, HouseholdRole } from '../types';
+import { CalendarEvent, HouseholdMember, HouseholdRole, PersonalScheduleEntry } from '../types';
 
 export type Permission =
   | 'manage_household'
@@ -14,7 +14,8 @@ export type Permission =
   | 'manage_bills'
   | 'manage_festivals'
   | 'use_ai_coordinator'
-  | 'confirm_ai_suggestion';
+  | 'confirm_ai_suggestion'
+  | 'manage_own_schedule';
 
 const ROLE_MATRIX: Record<HouseholdRole, Set<Permission>> = {
   Admin: new Set([
@@ -32,6 +33,7 @@ const ROLE_MATRIX: Record<HouseholdRole, Set<Permission>> = {
     'manage_festivals',
     'use_ai_coordinator',
     'confirm_ai_suggestion',
+    'manage_own_schedule',
   ]),
   Parent: new Set([
     'invite_members',
@@ -45,6 +47,7 @@ const ROLE_MATRIX: Record<HouseholdRole, Set<Permission>> = {
     'manage_festivals',
     'use_ai_coordinator',
     'confirm_ai_suggestion',
+    'manage_own_schedule',
   ]),
   Member: new Set([
     'create_event',
@@ -54,8 +57,9 @@ const ROLE_MATRIX: Record<HouseholdRole, Set<Permission>> = {
     'manage_festivals',
     'use_ai_coordinator',
     'confirm_ai_suggestion',
+    'manage_own_schedule',
   ]),
-  Child: new Set(['complete_task', 'manage_groceries', 'use_ai_coordinator']),
+  Child: new Set(['complete_task', 'manage_groceries', 'use_ai_coordinator', 'manage_own_schedule']),
 };
 
 export function hasPermission(role: HouseholdRole | undefined, permission: Permission): boolean {
@@ -95,4 +99,37 @@ export function filterVisibleEvents(
       return ev;
     })
     .filter((ev): ev is CalendarEvent => ev !== null);
+}
+
+export function filterVisibleSchedules(
+  schedules: PersonalScheduleEntry[],
+  viewer: HouseholdMember | undefined,
+  members: HouseholdMember[]
+): PersonalScheduleEntry[] {
+  if (!viewer) return [];
+  const membersMap = new Map(members.map((m) => [m.id, m]));
+  const isParentOrAdmin = viewer.role === 'Admin' || viewer.role === 'Parent';
+
+  return schedules
+    .filter((s) => s.householdId === viewer.householdId)
+    .map((s) => {
+      if (s.memberId === viewer.id) {
+        return s;
+      }
+      const owner = membersMap.get(s.memberId);
+      const visibility = s.visibility || owner?.scheduleVisibility || 'full';
+
+      if (visibility === 'private') return null;
+      if (visibility === 'parents_only' && !isParentOrAdmin) return null;
+      if (visibility === 'busy_only') {
+        return {
+          ...s,
+          title: `${owner?.name || 'Member'} — ${s.entryType === 'available' ? 'Available' : 'Busy'}`,
+          notes: 'Hidden by individual schedule visibility preference',
+          isRedacted: true,
+        };
+      }
+      return s;
+    })
+    .filter((s): s is PersonalScheduleEntry => s !== null);
 }

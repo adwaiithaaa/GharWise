@@ -5,3 +5,16 @@ node_modules/
 dist/
 __pycache__/
 .pytest_cache/
+
+# Local demo data
+backend/.demo_store.json
+
+# AWS Lambda deployment artifacts
+lambda-package/
+gharwise-lambda.zip
+
+# Python build artifacts
+*.py[cod]
+
+# TypeScript build cache
+*.tsbuildinfo

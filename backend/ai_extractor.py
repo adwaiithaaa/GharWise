@@ -244,7 +244,7 @@ def _try_bedrock_extract(
     reference_date: str,
     config: Any,
 ) -> Optional[List[Dict[str, Any]]]:
-    if not getattr(config, "is_aws_enabled", False):
+    if not getattr(config, "is_bedrock_configured", False):
         return None
     try:
         import boto3  # type: ignore
