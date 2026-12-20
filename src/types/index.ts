@@ -140,6 +140,9 @@ export interface AccountPreferences {
     calendarUpdates: boolean;
     reminders: boolean;
   };
+  preferredNickname?: string;
+  taraIntroDone?: boolean;
+  taraMemoryEnabled?: boolean;
 }
 
 export type EventCategory =
@@ -404,6 +407,7 @@ export interface CoordinatorActionResponse {
   intent: string;
   requiresConfirmation: boolean;
   reply: string;
+  conversationId?: string;
   confirmationPrompt?: string;
   recommendedMemberId?: string;
   recommendedMemberName?: string;
@@ -415,8 +419,14 @@ export interface CoordinatorActionResponse {
       | 'assign_responsibility'
       | 'create_event'
       | 'create_task'
+      | 'update_task'
+      | 'create_reminder'
       | 'create_festive_plan'
-      | 'reschedule_event';
+      | 'create_event_plan'
+      | 'add_groceries'
+      | 'add_grocery'
+      | 'reschedule_event'
+      | 'save_memory';
     title: string;
     eventId?: string;
     memberId?: string;
@@ -429,6 +439,8 @@ export interface CoordinatorActionResponse {
     category?: string;
     priority?: HouseholdTask['priority'];
     dueDate?: string;
+    taskId?: string;
+    status?: HouseholdTask['status'];
     occasion?: FestivePlan['occasion'];
     guests?: number;
     tasks?: Array<{
@@ -438,5 +450,56 @@ export interface CoordinatorActionResponse {
       category: string;
     }>;
     groceries?: string[];
+    memoryScope?: 'personal' | 'household';
+    memoryContent?: string;
   };
+}
+
+export interface TaraMemory {
+  id: string;
+  scope: 'personal' | 'household';
+  category: string;
+  content: string;
+  factStatus: 'confirmed' | 'inferred';
+  confidence?: number;
+  source?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  createdByName?: string;
+}
+
+export interface TaraConversation {
+  id: string;
+  householdId: string;
+  title: string;
+  turnCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TaraConversationTurn {
+  id: string;
+  conversationId: string;
+  userMessage: string;
+  taraReply: string;
+  intent: string;
+  responsePayload?: CoordinatorActionResponse;
+  createdAt: string;
+}
+
+export interface TaraActionResult {
+  applied?: boolean;
+  cancelled?: boolean;
+  actionType?: string;
+  message?: string;
+  createdTask?: HouseholdTask;
+  updatedTask?: HouseholdTask;
+  createdTasks?: HouseholdTask[];
+  createdEvent?: CalendarEvent;
+  updatedEvent?: CalendarEvent;
+  createdGroceries?: GroceryItem[];
+  notification?: AppNotification;
+  savedMemory?: TaraMemory;
+  error?: string;
+  conflicts?: ConflictInfo[];
 }

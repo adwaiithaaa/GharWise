@@ -1,6 +1,7 @@
 import React from 'react';
 import { Bell, CheckCheck, Sparkles, Receipt, Calendar, CheckSquare, X } from 'lucide-react';
 import { useGharWise } from '../../context/GharWiseContext';
+import { TaraCompanion } from '../tara/TaraExperience';
 
 export const NotificationDrawer: React.FC<{ open: boolean; onClose: () => void }> = ({
   open,
@@ -53,7 +54,7 @@ export const NotificationDrawer: React.FC<{ open: boolean; onClose: () => void }
         <div className="flex-1 overflow-y-auto p-4 space-y-3">
           {notifications.length === 0 ? (
             <div className="text-center py-12 text-sm text-[#6A7970]">
-              All caught up! No household notifications right now.
+              <TaraCompanion message="All caught up! There are no household notifications right now." prompt="Help me review household plans" actionLabel="Review plans" />
             </div>
           ) : (
             notifications.map((n) => (

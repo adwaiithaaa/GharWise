@@ -11,7 +11,6 @@ from .account_deletion import AccountDeletionError, delete_account
 from .config import load_config
 from .coordinator import (
     build_household_availability_overview,
-    coordinate_natural_language,
     detect_conflicts,
     validate_event_update_payload,
     validate_grocery_payload,
@@ -40,6 +39,17 @@ from .permissions import (
     require_permission,
 )
 from .repository import HouseholdRepository
+from .tara_service import (
+    coordinate_tara_request,
+    delete_tara_memory,
+    execute_tara_action_request,
+    list_tara_memories,
+    public_conversation_page,
+    public_turn_page,
+    RateLimitExceeded,
+    save_tara_memory,
+)
+from .tara_memory import resolve_user_key
 
 logger = logging.getLogger("gharwise.lambda")
 
@@ -260,6 +270,19 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
                 "timezone": "Asia/Kolkata",
                 "currency": "INR",
             }
+            founder_prefs: Dict[str, Any] = {}
+            try:
+                existing_memberships = _REPO.get_user_memberships(user_id)
+                for m in existing_memberships:
+                    m_prefs = m.get("preferences")
+                    if isinstance(m_prefs, dict):
+                        if m_prefs.get("preferredNickname") and "preferredNickname" not in founder_prefs:
+                            founder_prefs["preferredNickname"] = m_prefs["preferredNickname"]
+                        if "taraIntroDone" in m_prefs and "taraIntroDone" not in founder_prefs:
+                            founder_prefs["taraIntroDone"] = bool(m_prefs["taraIntroDone"])
+            except Exception:
+                founder_prefs = {}
+
             founder = {
                 "id": f"mem-{uuid.uuid4().hex[:8]}",
                 "householdId": hh_id,
@@ -272,6 +295,12 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
                 "avatarBg": "#E6F2EA",
                 "scheduleVisibility": "full",
                 "statusNote": "Available",
+                **({"preferences": {
+                    "dateFormat": "DD/MM/YYYY",
+                    "timeFormat": "12h",
+                    "notifications": {"taskAssignments": True, "calendarUpdates": True, "reminders": True},
+                    **founder_prefs,
+                }} if founder_prefs else {}),
             }
             created = _REPO.create_household(household, founder)
             return _response(201, created, event)
@@ -306,6 +335,19 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
                 else (body.get("email") or auth["email"] or "")
             )
 
+            inherited_prefs: Dict[str, Any] = {}
+            try:
+                existing_memberships = _REPO.get_user_memberships(user_id)
+                for m in existing_memberships:
+                    m_prefs = m.get("preferences")
+                    if isinstance(m_prefs, dict):
+                        if m_prefs.get("preferredNickname") and "preferredNickname" not in inherited_prefs:
+                            inherited_prefs["preferredNickname"] = m_prefs["preferredNickname"]
+                        if "taraIntroDone" in m_prefs and "taraIntroDone" not in inherited_prefs:
+                            inherited_prefs["taraIntroDone"] = bool(m_prefs["taraIntroDone"])
+            except Exception:
+                inherited_prefs = {}
+
             deterministic_member_id = "mem-" + uuid.uuid5(
                 uuid.NAMESPACE_URL, f"gharwise:{hh['id']}:{user_id}"
             ).hex
@@ -321,6 +363,12 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
                 "avatarBg": "#E4F0F9",
                 "scheduleVisibility": "full",
                 "statusNote": "Joined household",
+                **({"preferences": {
+                    "dateFormat": "DD/MM/YYYY",
+                    "timeFormat": "12h",
+                    "notifications": {"taskAssignments": True, "calendarUpdates": True, "reminders": True},
+                    **inherited_prefs,
+                }} if inherited_prefs else {}),
             }
             joined_member = _REPO.join_household_member(hh["id"], member)
             return _response(201, {"household": hh, "member": joined_member, "alreadyMember": joined_member["id"] != member["id"]}, event)
@@ -396,9 +444,10 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
             preferences = body.get("preferences")
             if not isinstance(preferences, dict):
                 return _response(400, {"error": "Preferences must be an object."}, event)
-            date_format = preferences.get("dateFormat", "DD/MM/YYYY")
-            time_format = preferences.get("timeFormat", "12h")
-            notifications = preferences.get("notifications", {})
+            existing_prefs = dict(viewer.get("preferences") or {})
+            date_format = preferences.get("dateFormat", existing_prefs.get("dateFormat", "DD/MM/YYYY"))
+            time_format = preferences.get("timeFormat", existing_prefs.get("timeFormat", "12h"))
+            notifications = preferences.get("notifications", existing_prefs.get("notifications", {}))
             if date_format not in {"DD/MM/YYYY", "MM/DD/YYYY", "YYYY-MM-DD"}:
                 return _response(400, {"error": "Invalid date format."}, event)
             if time_format not in {"12h", "24h"}:
@@ -409,13 +458,68 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
                 for key, value in notifications.items()
             ):
                 return _response(400, {"error": "Invalid notification preferences."}, event)
-            updated_member = dict(viewer)
-            updated_member["preferences"] = {
+
+            if "preferredNickname" in preferences:
+                raw_nick = preferences.get("preferredNickname")
+                if raw_nick is not None and not isinstance(raw_nick, str):
+                    return _response(400, {"error": "Preferred nickname must be text."}, event)
+                preferred_nickname = (raw_nick or "").strip()
+                if len(preferred_nickname) > 40:
+                    return _response(400, {"error": "Preferred nickname must be 40 characters or fewer."}, event)
+            else:
+                preferred_nickname = str(existing_prefs.get("preferredNickname") or "").strip()
+
+            if "taraIntroDone" in preferences:
+                if not isinstance(preferences.get("taraIntroDone"), bool):
+                    return _response(400, {"error": "Invalid Tara onboarding flag."}, event)
+                tara_intro_done = bool(preferences.get("taraIntroDone"))
+            else:
+                tara_intro_done = bool(existing_prefs.get("taraIntroDone", False))
+
+            if "taraMemoryEnabled" in preferences and not isinstance(preferences.get("taraMemoryEnabled"), bool):
+                return _response(400, {"error": "Tara memory preference must be a boolean."}, event)
+            tara_memory_enabled = bool(preferences.get("taraMemoryEnabled", existing_prefs.get("taraMemoryEnabled", True)))
+
+            next_prefs: Dict[str, Any] = {
                 "dateFormat": date_format,
                 "timeFormat": time_format,
                 "notifications": {key: bool(notifications.get(key, True)) for key in allowed_notifications},
             }
+            if preferred_nickname:
+                next_prefs["preferredNickname"] = preferred_nickname
+            if tara_intro_done:
+                next_prefs["taraIntroDone"] = True
+            next_prefs["taraMemoryEnabled"] = tara_memory_enabled
+
+            updated_member = dict(viewer)
+            updated_member["preferences"] = next_prefs
             _REPO.put_entity("members", updated_member, "MEMBER")
+
+            # Sync personal nickname & Tara intro status across this user's own memberships only
+            if "preferredNickname" in preferences or "taraIntroDone" in preferences or "taraMemoryEnabled" in preferences:
+                for other_member in _REPO.get_user_memberships(user_id):
+                    if other_member.get("id") == viewer.get("id") and other_member.get("householdId") == household_id:
+                        continue
+                    if _CONFIG.is_aws_enabled and other_member.get("cognitoSub") != user_id:
+                        continue
+                    if not _CONFIG.is_aws_enabled and other_member.get("id") != viewer.get("id") and other_member.get("cognitoSub") != user_id:
+                        continue
+                    other_prefs = dict(other_member.get("preferences") or {
+                        "dateFormat": "DD/MM/YYYY",
+                        "timeFormat": "12h",
+                        "notifications": {key: True for key in allowed_notifications},
+                    })
+                    if preferred_nickname:
+                        other_prefs["preferredNickname"] = preferred_nickname
+                    else:
+                        other_prefs.pop("preferredNickname", None)
+                    if tara_intro_done:
+                        other_prefs["taraIntroDone"] = True
+                    other_prefs["taraMemoryEnabled"] = tara_memory_enabled
+                    synced_member = dict(other_member)
+                    synced_member["preferences"] = other_prefs
+                    _REPO.put_entity("members", synced_member, "MEMBER")
+
             return _response(200, {"member": updated_member}, event)
 
         if path.startswith("/api/members/") and method == "PATCH":
@@ -594,30 +698,127 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
             _REPO.put_entity("personalSchedules", updated_entry, "SCHEDULE")
             return _response(200, {"schedule": updated_entry, "conflicts": conflicts}, event)
 
+        if path == "/api/tara/memories" and method == "GET":
+            return _response(200, list_tara_memories(_REPO, _CONFIG, viewer, household_id), event)
+
+        if path == "/api/tara/actions/confirm" and method == "POST":
+            action = body.get("action")
+            if not isinstance(action, dict):
+                return _response(400, {"error": "A structured action is required."}, event)
+            try:
+                status, result = execute_tara_action_request(
+                    _REPO,
+                    _CONFIG,
+                    bundle,
+                    viewer,
+                    household_id,
+                    action,
+                    str(body.get("decision") or "confirm"),
+                    str(body.get("idempotencyKey") or ""),
+                )
+            except RateLimitExceeded as err:
+                return _response(429, {"error": str(err)}, event)
+            return _response(status, result, event)
+
+        if path == "/api/tara/memories" and method == "POST":
+            try:
+                result = save_tara_memory(
+                    _REPO, _CONFIG, viewer, household_id,
+                    str(body.get("scope") or "personal"),
+                    str(body.get("content") or ""),
+                    body.get("category"),
+                )
+            except PermissionError as err:
+                return _response(err.status_code, {"error": str(err)}, event)
+            except ValueError as err:
+                return _response(400, {"error": str(err)}, event)
+            return _response(200, result, event)
+
+        memory_prefix = "/api/tara/memories/"
+        if path.startswith(memory_prefix) and method in ("PATCH", "DELETE"):
+            memory_id = path[len(memory_prefix):].strip("/")
+            if not memory_id or "/" in memory_id:
+                return _response(404, {"error": "Memory not found."}, event)
+            if method == "PATCH":
+                try:
+                    result = save_tara_memory(
+                        _REPO, _CONFIG, viewer, household_id,
+                        str(body.get("scope") or "personal"),
+                        str(body.get("content") or ""),
+                        body.get("category"), memory_id,
+                    )
+                except LookupError as err:
+                    return _response(404, {"error": str(err)}, event)
+                except PermissionError as err:
+                    return _response(err.status_code, {"error": str(err)}, event)
+                except ValueError as err:
+                    return _response(400, {"error": str(err)}, event)
+                return _response(200, result, event)
+            try:
+                if not delete_tara_memory(_REPO, _CONFIG, viewer, household_id, memory_id):
+                    return _response(404, {"error": "Memory not found."}, event)
+            except PermissionError as err:
+                return _response(err.status_code, {"error": str(err)}, event)
+            return _response(200, {"deleted": True, "id": memory_id}, event)
+
+        if path == "/api/tara/conversations" and method == "GET":
+            query = event.get("queryStringParameters") or {}
+            try:
+                limit = max(1, min(50, int(query.get("limit") or 20)))
+                offset = max(0, int(query.get("offset") or 0))
+            except (TypeError, ValueError):
+                return _response(400, {"error": "Invalid conversation pagination."}, event)
+            return _response(200, public_conversation_page(_REPO.list_conversations(resolve_user_key(viewer, _CONFIG.is_aws_enabled), household_id, limit, offset)), event)
+
+        if path == "/api/tara/conversations" and method == "DELETE":
+            count = _REPO.clear_user_conversations(resolve_user_key(viewer, _CONFIG.is_aws_enabled), household_id)
+            return _response(200, {"deleted": count}, event)
+
+        conversation_prefix = "/api/tara/conversations/"
+        if path.startswith(conversation_prefix):
+            remainder = path[len(conversation_prefix):].strip("/")
+            if remainder.endswith("/turns") and method == "GET":
+                conversation_id = remainder[:-len("/turns")].strip("/")
+                user_key = resolve_user_key(viewer, _CONFIG.is_aws_enabled)
+                if not _REPO.get_conversation(user_key, household_id, conversation_id):
+                    return _response(404, {"error": "Conversation not found."}, event)
+                query = event.get("queryStringParameters") or {}
+                try:
+                    limit = max(1, min(100, int(query.get("limit") or 50)))
+                    offset = max(0, int(query.get("offset") or 0))
+                except (TypeError, ValueError):
+                    return _response(400, {"error": "Invalid conversation pagination."}, event)
+                return _response(200, public_turn_page(_REPO.list_conversation_turns(user_key, household_id, conversation_id, limit, offset)), event)
+            if method == "DELETE" and remainder and "/" not in remainder:
+                deleted = _REPO.delete_conversation(resolve_user_key(viewer, _CONFIG.is_aws_enabled), household_id, remainder)
+                if not deleted:
+                    return _response(404, {"error": "Conversation not found."}, event)
+                return _response(200, {"deleted": True, "id": remainder}, event)
+
         if method == "POST" and path == "/api/ai/coordinate":
             require_permission(viewer, "use_ai_coordinator")
             instruction = (body.get("instruction") or "").strip()
             if not instruction:
                 return _response(400, {"error": "Instruction text is required."}, event)
             ref_date = body.get("referenceDate") or datetime.now().strftime("%Y-%m-%d")
-            coord_bundle = dict(bundle)
-            coord_bundle["events"] = [
-                filtered
-                for filtered in (
-                    filter_event_for_viewer(e, viewer, members_by_id)
-                    for e in bundle.get("events", [])
+            try:
+                result = coordinate_tara_request(
+                    _REPO,
+                    _CONFIG,
+                    instruction,
+                    bundle,
+                    viewer,
+                    household_id,
+                    ref_date,
+                    body.get("conversationId"),
+                    body.get("idempotencyKey"),
                 )
-                if filtered is not None
-            ]
-            coord_bundle["personalSchedules"] = [
-                filtered
-                for filtered in (
-                    filter_schedule_for_viewer(s, viewer, members_by_id)
-                    for s in bundle.get("personalSchedules", [])
-                )
-                if filtered is not None
-            ]
-            result = coordinate_natural_language(instruction, coord_bundle, ref_date, _CONFIG)
+            except RateLimitExceeded as err:
+                return _response(429, {"error": str(err)}, event)
+            except LookupError as err:
+                return _response(404, {"error": str(err)}, event)
+            except PermissionError as err:
+                return _response(401, {"error": str(err)}, event)
             return _response(200, result, event)
 
         if method == "POST" and path == "/api/ai/suggestions/scan":

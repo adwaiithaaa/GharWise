@@ -200,13 +200,16 @@ def delete_account(
             status_code=409,
         )
 
-    # --- Anonymise memberships & remove personal schedules ---
+    # --- Anonymise memberships & remove personal schedules, memories & conversations ---
     anonymised = 0
     schedules_deleted = 0
     try:
+        user_keys_to_scrub = {cognito_sub}
         for plan in plans:
             hh_id = plan["householdId"]
             member = plan["member"]
+            if member.get("id"):
+                user_keys_to_scrub.add(str(member["id"]))
             scrubbed = _anonymise_member(member)
             repo.put_entity("members", scrubbed, "MEMBER")
             anonymised += 1
@@ -216,6 +219,12 @@ def delete_account(
                         "personalSchedules", hh_id, sched["id"], "SCHEDULE"
                     ):
                         schedules_deleted += 1
+        for ukey in user_keys_to_scrub:
+            if hasattr(repo, "list_user_memories"):
+                for mem in repo.list_user_memories(ukey):
+                    repo.delete_user_memory(ukey, mem["id"])
+            if hasattr(repo, "clear_user_conversations"):
+                repo.clear_user_conversations(ukey)
     except Exception as exc:
         logger.error(
             "Account deletion data phase failed for sub %s...: %s",

@@ -28,6 +28,9 @@ import { Modal } from './components/common/Modal';
 import { GharWiseLogo } from './components/common/Illustrations';
 import { previewHouseholdInviteApi } from './services/api';
 import { HouseholdRole, NavSection } from './types';
+import { buildTaraDailyBriefing, getTaraLocalDate, TaraFloatingCompanion, TaraIntroduction, useTaraPreferences } from './components/tara/TaraExperience';
+import { getPreferredNickname } from './utils/userPreferences';
+import { detectConflicts } from './services/coordinatorEngine';
 
 const NAV_TO_PATH: Record<NavSection, string> = {
   home: '/',
@@ -312,12 +315,41 @@ const GharWiseShell: React.FC = () => {
     retryWorkspaceLoad,
     signOut,
     authUser,
+    currentUser,
+    currentHousehold,
+    tasks,
+    visibleEvents,
+    notifications,
+    suggestions,
+    visiblePersonalSchedules,
   } = useGharWise();
   const location = useLocation();
   const navigate = useNavigate();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [householdModalOpen, setHouseholdModalOpen] = useState(false);
+  const { preferences: taraPreferences } = useTaraPreferences(currentUser.id, currentHousehold.id);
+  const taraTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || currentHousehold.timezone;
+  const taraToday = getTaraLocalDate(new Date(), taraTimeZone);
+  const taraDueTasks = tasks.filter((task) => task.status === 'Pending' && task.assignedToId === currentUser.id && task.dueDate <= taraToday).length;
+  const taraUpcomingEvent = [...visibleEvents].filter((event) => event.date >= taraToday).sort((a, b) => `${a.date}${a.startTime}`.localeCompare(`${b.date}${b.startTime}`))[0];
+  const taraPendingDecisions = suggestions.filter((suggestion) => suggestion.status === 'pending' && (suggestion.recommendedMemberId === currentUser.id || suggestion.beneficiaryMemberId === currentUser.id)).length;
+  const taraUnreadReminders = notifications.filter((notification) => !notification.read).length;
+  const taraConflictKeys = new Set<string>();
+  visibleEvents.filter((event) => event.memberId === currentUser.id && event.date >= taraToday).forEach((event) => {
+    detectConflicts(visibleEvents, currentUser.id, event.date, event.startTime, event.endTime, 15, event.id, visiblePersonalSchedules).forEach((conflict) => taraConflictKeys.add([event.id, conflict.eventId || conflict.reason].sort().join(':')));
+  });
+  const taraMessage = buildTaraDailyBriefing({
+    name: getPreferredNickname(currentUser),
+    timeZone: taraTimeZone,
+    now: new Date(),
+    dueTaskCount: taraDueTasks,
+    upcomingEventTitle: taraUpcomingEvent?.title,
+    pendingDecisionCount: taraPendingDecisions,
+    unreadUpdateCount: taraUnreadReminders,
+    conflictCount: taraConflictKeys.size,
+    frequency: taraPreferences.frequency,
+  });
 
   // Sync URL pathname -> activeNav
   useEffect(() => {
@@ -413,6 +445,8 @@ const GharWiseShell: React.FC = () => {
     );
   }
 
+  const isDashboardRoute = location.pathname === '/';
+
   return (
     <div className="min-h-screen flex bg-[#FAF7EF] text-[#1E2B24]">
       <Sidebar
@@ -425,7 +459,7 @@ const GharWiseShell: React.FC = () => {
           onOpenNotifications={() => setNotificationsOpen(true)}
           onOpenCreateHousehold={() => setHouseholdModalOpen(true)}
         />
-        <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 max-w-[1440px] w-full mx-auto">
+        <main className={`flex-1 px-4 sm:px-6 lg:px-8 py-6 max-w-[1440px] w-full mx-auto ${isDashboardRoute ? '' : 'pb-24 sm:pb-20'}`}>
           <Routes>
             <Route path="/" element={<DashboardPage />} />
             <Route path="/coordinator" element={<AIAssistantPage />} />
@@ -447,11 +481,20 @@ const GharWiseShell: React.FC = () => {
         open={notificationsOpen}
         onClose={() => setNotificationsOpen(false)}
       />
+      <TaraFloatingCompanion
+        message={taraMessage}
+        prompt={taraDueTasks > 0 ? 'Help me plan my due tasks' : taraUpcomingEvent ? `Help me prepare for ${taraUpcomingEvent.title}` : 'Help me coordinate our household'}
+        frequency={taraPreferences.frequency}
+        userId={currentUser.id}
+        householdId={currentHousehold.id}
+        hidden={isDashboardRoute}
+      />
       <CreateOrJoinHouseholdModal
         open={householdModalOpen}
         onClose={() => setHouseholdModalOpen(false)}
       />
       <ToastContainer />
+      <TaraIntroduction userId={currentUser.id} householdId={currentHousehold.id} />
     </div>
   );
 };

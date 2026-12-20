@@ -1,20 +1,23 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocked = vi.hoisted(() => ({ context: {} as Record<string, unknown> }));
 vi.mock('../../../context/GharWiseContext', () => ({ useGharWise: () => mocked.context }));
 
 import { AIAssistantPage, CoordinatorRecommendationCard, CoordinatorRequestStatus } from '../AIAssistantPage';
+import { TaraFloatingCompanion } from '../../tara/TaraExperience';
 
-const renderPage = () => renderToStaticMarkup(<AIAssistantPage />);
+const renderPage = () => renderToStaticMarkup(<MemoryRouter><AIAssistantPage /></MemoryRouter>);
 
 describe('AI coordinator workspace', () => {
   beforeEach(() => {
     mocked.context = {
       suggestions: [], members: [{ id: 'm1', name: 'Mira', role: 'Parent' }],
       currentUser: { id: 'm1', name: 'Mira', role: 'Parent' },
-      allHouseholdEvents: [], tasks: [], backendMode: 'local-demo',
+      currentHousehold: { id: 'hh-1', name: 'Home', timezone: 'Asia/Kolkata' },
+      allHouseholdEvents: [], visibleEvents: [], visiblePersonalSchedules: [], tasks: [], backendMode: 'local-demo',
       askCoordinator: vi.fn(), commitCoordinatorAction: vi.fn(),
       respondToSuggestion: vi.fn(), scanCoordinatorSuggestions: vi.fn(),
       can: () => true,
@@ -41,6 +44,11 @@ describe('AI coordinator workspace', () => {
 
   it('explains the empty attention state and keeps refresh available', () => {
     const markup = renderPage();
+    expect(markup).toContain('data-expression="happy"');
+    expect(markup).toContain('Tara: Ask Tara');
+    expect(markup).toContain('Ready to help with household coordination.');
+    expect(markup).toContain('tara-coordinator-companion');
+    expect(markup).toContain('aria-label="Tara: Ask Tara"');
     expect(markup).toContain('Refresh');
     expect(markup).toContain('Refresh to check for unassigned tasks, events and conflicts.');
   });
@@ -48,7 +56,8 @@ describe('AI coordinator workspace', () => {
   it('respects frontend permission gating for approval controls', () => {
     mocked.context.can = (permission: string) => permission === 'use_ai_coordinator';
     const markup = renderPage();
-    expect(markup).toContain('Ask your coordinator');
+    expect(markup).toContain('Talk to Tara, your AI Coordinator ✨');
+    expect(markup).toContain('Ask Tara a question or tell her what you need...');
     expect(markup).not.toContain('Confirm and apply');
   });
 
@@ -63,7 +72,7 @@ describe('AI coordinator workspace', () => {
   });
 
   it('renders loading, error and success request states clearly', () => {
-    expect(renderToStaticMarkup(<CoordinatorRequestStatus loading />)).toContain('Checking schedules and workload');
+    expect(renderToStaticMarkup(<CoordinatorRequestStatus loading />)).toContain('Tara is checking schedules and workload');
     expect(renderToStaticMarkup(<CoordinatorRequestStatus error="Permission denied" />)).toContain('Permission denied');
     expect(renderToStaticMarkup(<CoordinatorRequestStatus success="Saved from server" />)).toContain('Saved from server');
   });
@@ -73,5 +82,16 @@ describe('AI coordinator workspace', () => {
     expect(renderPage()).toContain('Connected household workspace');
     mocked.context.backendMode = 'local-demo';
     expect(renderPage()).toContain('Demo workspace');
+  });
+
+  it('keeps the floating Tara launcher accessible and closed until the user opens it, and hides it when hidden=true', () => {
+    const markup = renderToStaticMarkup(<MemoryRouter><TaraFloatingCompanion message="Good morning, Mira!" prompt="Review my tasks" frequency="friendly" userId="m1" householdId="hh-1" /></MemoryRouter>);
+    expect(markup).toContain('aria-label="Open Tara companion"');
+    expect(markup).toContain('aria-expanded="false"');
+    expect(markup).toContain('tara-floating-launcher');
+    expect(markup).not.toContain('Tara household briefing');
+
+    const hiddenMarkup = renderToStaticMarkup(<MemoryRouter><TaraFloatingCompanion message="Good morning, Mira!" prompt="Review my tasks" frequency="friendly" userId="m1" householdId="hh-1" hidden /></MemoryRouter>);
+    expect(hiddenMarkup).toBe('');
   });
 });

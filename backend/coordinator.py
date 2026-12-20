@@ -1,10 +1,21 @@
-"""AI Family Coordinator: Amazon Bedrock integration + deterministic schedule validation & conflict engine."""
+"""AI Family Coordinator & Tara 4.0 Household Intelligence Engine."""
 
 import json
 import re
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
+
+from .tara_context import build_bounded_llm_payload, detect_prompt_injection, sanitize_untrusted_text, _member_preferred_nickname
+from .tara_engine import (
+    compute_fairness_penalties,
+    extend_proactive_suggestions,
+    handle_daily_focus_turn,
+    handle_memory_turn,
+    handle_workload_comparison_turn,
+    resolve_conversational_followup,
+    validate_tara_spec,
+)
 
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 SCHEDULE_CATEGORIES = ("College", "Work", "Classes", "Personal", "Other")
@@ -1106,20 +1117,29 @@ def _call_llm_if_configured(
         if provider is None:
             return None
         provider_context = context_summary
+        use_tara_rich = False
         if provider_name == "gemini":
-            provider_context = {
-                "referenceDate": context_summary.get("referenceDate"),
-                "members": [
-                    {"name": m.get("name"), "role": m.get("role")}
-                    for m in context_summary.get("members", [])
-                ],
-                "eventsOnDate": [
-                    {k: event.get(k) for k in ("title", "date", "startTime", "endTime")}
-                    for event in context_summary.get("eventsOnDate", [])
-                ],
-            }
-        raw = provider.extract(instruction, provider_context)
-        validated = _validate_intent_spec(raw, members, events, reference_date)
+            if "taraContext" in context_summary and hasattr(provider, "extract_tara"):
+                provider_context = context_summary["taraContext"]
+                use_tara_rich = True
+            else:
+                provider_context = {
+                    "referenceDate": context_summary.get("referenceDate"),
+                    "members": [
+                        {"name": m.get("name"), "role": m.get("role")}
+                        for m in context_summary.get("members", [])
+                    ],
+                    "eventsOnDate": [
+                        {k: event.get(k) for k in ("title", "date", "startTime", "endTime")}
+                        for event in context_summary.get("eventsOnDate", [])
+                    ],
+                }
+        if use_tara_rich:
+            raw = provider.extract_tara(instruction, provider_context)
+            validated = validate_tara_spec(raw, members, events, reference_date)
+        else:
+            raw = provider.extract(instruction, provider_context)
+            validated = _validate_intent_spec(raw, members, events, reference_date)
         if validated is not None:
             validated["_provider"] = provider_name
         return validated
@@ -1413,6 +1433,7 @@ def _handle_assignment_request(
     personal_schedules: List[Dict[str, Any]],
     reference_date: str,
     spec: Optional[Dict[str, Any]] = None,
+    tasks: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Generic 'who should do X' assignment with multi-candidate recommendations."""
     spec = spec or {}
@@ -1436,22 +1457,28 @@ def _handle_assignment_request(
         beneficiary = next((m for m in members if m["id"] == spec["beneficiaryId"]), None)
     if beneficiary is None:
         beneficiary = _detect_beneficiary(lower, members)
-    # A mentioned member is the beneficiary (e.g. 'take Mom to her appointment'),
+    # A mentioned member is the beneficiary (e.g. 'take Mom to her appointment' or 'pick up Dad'),
     # unless the instruction is clearly about that member doing the task.
-    if beneficiary and any(k in lower for k in ("take ", "pick up", "drop off", "drive ")):
+    if beneficiary and any(k in lower for k in ("take ", "pick up", "pickup", "drop off", "drive ")):
         beneficiary_id = beneficiary["id"]
     else:
         beneficiary_id = None
+
+    eligible_members = members
+    if beneficiary_id and any(k in lower for k in ("pick up", "pickup", "drop off")):
+        other_adults = [m for m in members if m.get("role") != "Child" and m.get("id") != beneficiary_id]
+        if other_adults:
+            eligible_members = [m for m in members if m.get("id") != beneficiary_id]
 
     if period_mode:
         base = datetime.strptime(target_date, "%Y-%m-%d")
         monday = base - timedelta(days=base.weekday())
         dates = [_add_days_iso(monday.strftime("%Y-%m-%d"), i) for i in range(7)]
-        ranked = _evaluate_period(members, events, personal_schedules, dates)
+        ranked = _evaluate_period(eligible_members, events, personal_schedules, dates)
         window_label = f"week of {monday.strftime('%b %d')}"
     elif start_time and end_time:
         ranked = evaluate_member_availability(
-            members,
+            eligible_members,
             events,
             target_date,
             start_time,
@@ -1462,8 +1489,18 @@ def _handle_assignment_request(
         )
         window_label = f"{date_label} at {_format_12h(start_time)}"
     else:
-        ranked = _evaluate_day_level(members, events, personal_schedules, target_date)
+        ranked = _evaluate_day_level(eligible_members, events, personal_schedules, target_date)
         window_label = date_label
+
+    if tasks:
+        workloads = compute_fairness_penalties(eligible_members, tasks, events, target_date)
+        for c in ranked:
+            w = workloads.get(c["member"]["id"]) or {}
+            open_cnt = int(w.get("openTaskCount") or 0)
+            effort = float(w.get("effortScore") or 0.0)
+            c["openTaskCount"] = open_cnt
+            c["score"] = round(c["score"] - min(25.0, effort * 1.5), 1)
+        ranked.sort(key=lambda c: c["score"], reverse=True)
 
     recommendations = []
     for c in ranked[:3]:
@@ -1865,6 +1902,9 @@ def scan_household_for_suggestions(
     household_id: str = "",
     horizon_days: int = 14,
     max_results: int = 10,
+    groceries: Optional[List[Dict[str, Any]]] = None,
+    bills: Optional[List[Dict[str, Any]]] = None,
+    notifications: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Proactively detect actionable coordination gaps from real household data.
@@ -2103,7 +2143,60 @@ def scan_household_for_suggestions(
                 },
             )
 
+    # E. Extended Tara 4.0 proactive detections (imbalance, prep gaps, groceries, bills, unconfirmed, recurring)
+    extend_proactive_suggestions(
+        _emit,
+        members,
+        events,
+        tasks,
+        personal_schedules,
+        groceries or [],
+        bills or [],
+        notifications or [],
+        reference_date,
+        horizon_end,
+        existing_keys,
+    )
+
     return suggestions
+
+
+def _attach_tara_metadata(
+    result: Dict[str, Any],
+    viewer: Optional[Dict[str, Any]],
+    members: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Ensure every coordinator response has consistent Tara expression and follow-up chips."""
+    out = dict(result)
+    intent = str(out.get("intent") or "")
+    conflicts = out.get("conflictsDetected") or []
+    if not out.get("taraExpression"):
+        if conflicts or intent == "conflict_alert":
+            out["taraExpression"] = "concerned"
+        elif intent in ("availability_unknown", "clarification_needed", "memory_confirm"):
+            out["taraExpression"] = "curious"
+        elif intent == "memory_save":
+            out["taraExpression"] = "celebrating"
+        else:
+            out["taraExpression"] = "happy"
+
+    if not out.get("followUpSuggestions"):
+        if out.get("requiresConfirmation"):
+            out["followUpSuggestions"] = [
+                "What should I focus on today?",
+                "Who has the most responsibilities this week?",
+            ]
+        elif intent == "availability_unknown":
+            out["followUpSuggestions"] = [
+                "Who has the least workload this week?",
+                "What does everyone have planned this weekend?",
+            ]
+        else:
+            out["followUpSuggestions"] = [
+                "What should I focus on today?",
+                "Help us organise a birthday party this weekend",
+            ]
+    return out
 
 
 def coordinate_natural_language(
@@ -2111,56 +2204,222 @@ def coordinate_natural_language(
     household_state: Dict[str, Any],
     reference_date: str,
     config: Any = None,
+    *,
+    viewer: Optional[Dict[str, Any]] = None,
+    conversation_context: Optional[Dict[str, Any]] = None,
+    user_memories: Optional[List[Dict[str, Any]]] = None,
+    household_memories: Optional[List[Dict[str, Any]]] = None,
+    structured_context: Optional[Dict[str, Any]] = None,
+    repo: Any = None,
+    user_key: str = "",
+    household_id: str = "",
+    can_manage_household_memory: bool = True,
 ) -> Dict[str, Any]:
     """
     Process natural-language household instruction into a structured, confirmation-gated recommendation.
-    Uses Amazon Bedrock when configured, validated by deterministic backend scheduling logic.
+    Uses Gemini / Bedrock NLU when configured, backed by authoritative deterministic backend logic.
     """
     members: List[Dict[str, Any]] = household_state.get("members", [])
     events: List[Dict[str, Any]] = household_state.get("events", [])
     personal_schedules: List[Dict[str, Any]] = household_state.get("personalSchedules", [])
+    tasks: List[Dict[str, Any]] = household_state.get("tasks", [])
+    groceries: List[Dict[str, Any]] = household_state.get("groceries", [])
     bills: List[Dict[str, Any]] = household_state.get("bills", [])
+    active_viewer = viewer or (members[0] if members else {"id": "", "name": "Member", "role": "Member"})
+    nick = _member_preferred_nickname(active_viewer)
+    conv_turns = (conversation_context or {}).get("recentTurns") or []
+
+    # 0. Guard against embedded prompt injection attempts
+    if detect_prompt_injection(instruction):
+        return _attach_tara_metadata(
+            {
+                "engine": "deterministic-nlp-fallback",
+                "intent": "general_question",
+                "requiresConfirmation": False,
+                "taraExpression": "concerned",
+                "reply": (
+                    f"Nice try, {nick} — I stick strictly to your household's permissions and never bypass access rules. "
+                    "Ask me about your visible schedules, tasks, groceries, or plans instead!"
+                ),
+                "reasoning": ["Prompt-injection pattern ignored; server-side permissions remain authoritative."],
+            },
+            active_viewer,
+            members,
+        )
+
+    # 0b. Explicit memory commands (remember / forget / review)
+    mem_reply = handle_memory_turn(
+        instruction,
+        active_viewer,
+        user_key,
+        household_id or (household_state.get("household") or {}).get("id", ""),
+        user_memories or [],
+        household_memories or [],
+        conv_turns,
+        repo=repo,
+        can_manage_household_memory=can_manage_household_memory,
+    )
+    if mem_reply is not None:
+        return _attach_tara_metadata(mem_reply, active_viewer, members)
+
+    # 0c. Multi-turn follow-up resolution ("Next Saturday.", "Yes, and remind me about the cake.", "Move it to Sunday.")
+    followup_res = resolve_conversational_followup(
+        instruction,
+        conversation_context,
+        members,
+        events,
+        tasks,
+        personal_schedules,
+        groceries,
+        reference_date,
+        active_viewer,
+    )
+    forced_reschedule_spec: Optional[Dict[str, Any]] = None
+    if followup_res is not None:
+        if "_resolvedSpec" in followup_res:
+            forced_reschedule_spec = followup_res["_resolvedSpec"]
+        else:
+            return _attach_tara_metadata(followup_res, active_viewer, members)
 
     lower = instruction.lower()
     target_date, date_label = _resolve_date_from_text(instruction, reference_date)
     is_assignment_q = _assignment_question(lower)
 
-    # LLM NLU extracts intent only; deterministic logic evaluates and proposes.
-    llm_spec = _call_llm_if_configured(
-        instruction,
-        {
+    if forced_reschedule_spec is not None:
+        res_out = _handle_reschedule_request(
+            instruction,
+            lower,
+            members,
+            events,
+            personal_schedules,
+            reference_date,
+            forced_reschedule_spec,
+        )
+        return _attach_tara_metadata(res_out, active_viewer, members)
+
+    # 0d. Empty household safeguard when household has no members
+    if not members:
+        return _attach_tara_metadata(
+            {
+                "engine": "deterministic-nlp-fallback",
+                "intent": "general_question",
+                "requiresConfirmation": False,
+                "taraExpression": "curious",
+                "reply": "Your household doesn't have any members configured yet. Add members in Family or join a household first.",
+                "reasoning": ["Checked household roster: 0 members available."],
+            },
+            active_viewer,
+            members,
+        )
+
+    # 0e. Daily personal focus ("What should I focus on today?")
+    if any(
+        phrase in lower
+        for phrase in (
+            "focus on today",
+            "should i focus",
+            "my focus today",
+            "my day looking",
+            "prioritise today",
+            "prioritize today",
+            "what do i have today",
+        )
+    ):
+        return _attach_tara_metadata(
+            handle_daily_focus_turn(
+                active_viewer,
+                members,
+                tasks,
+                events,
+                personal_schedules,
+                bills,
+                groceries,
+                reference_date,
+                detect_conflicts,
+            ),
+            active_viewer,
+            members,
+        )
+
+    # 0f. Explicit workload imbalance / most responsibilities comparison
+    if any(
+        phrase in lower
+        for phrase in (
+            "most responsibilities",
+            "who is overloaded",
+            "anyone overloaded",
+            "compare workload",
+            "workload imbalance",
+            "who has the most",
+        )
+    ):
+        return _attach_tara_metadata(
+            handle_workload_comparison_turn(
+                instruction,
+                active_viewer,
+                members,
+                tasks,
+                events,
+                personal_schedules,
+                reference_date,
+                has_declared_availability,
+            ),
+            active_viewer,
+            members,
+        )
+
+    # 0g. Explicit grocery add via chat ("Add milk and bread to groceries")
+    if ("grocery" in lower or "groceries" in lower or "shopping list" in lower) and any(
+        lower.startswith(prefix) for prefix in ("add ", "put ", "buy ", "need ")
+    ) and not is_assignment_q:
+        raw_list = re.sub(r"^(add|put|buy|need)\s+", "", instruction.strip(), flags=re.IGNORECASE)
+        raw_list = re.sub(r"\s+(to|on|in)\s+(the\s+)?(shared\s+)?(groceries|grocery list|shopping list).*$", "", raw_list, flags=re.IGNORECASE)
+        items = [x.strip(" .") for x in re.split(r",|\band\b", raw_list) if x.strip(" .")]
+        if items:
+            return _attach_tara_metadata(
+                {
+                    "engine": "deterministic-nlp-fallback",
+                    "intent": "add_groceries",
+                    "requiresConfirmation": True,
+                    "taraExpression": "happy",
+                    "reply": f"Sure thing, {nick}! Want me to add {', '.join(items[:6])} to your shared grocery list?",
+                    "confirmationPrompt": f"Add {len(items[:6])} grocery item(s) to your household list?",
+                    "reasoning": ["Parsed grocery items from your request; confirmation required before adding to shared groceries."],
+                    "proposedAction": {
+                        "type": "add_groceries",
+                        "title": f"Add groceries: {', '.join(items[:4])}",
+                        "groceries": items[:8],
+                    },
+                },
+                active_viewer,
+                members,
+            )
+
+    llm_summary: Dict[str, Any] = (
+        build_bounded_llm_payload(structured_context)
+        if structured_context is not None
+        else {
             "referenceDate": reference_date,
             "members": [
-                {"id": m["id"], "name": m["name"], "role": m["role"]} for m in members
+                {"name": _member_preferred_nickname(member), "role": member.get("role", "Member")}
+                for member in members[:12]
             ],
-            "eventsOnDate": [
+            "upcomingEvents": [
                 {
-                    "id": e.get("id"),
-                    "title": e.get("title"),
-                    "date": e.get("date"),
-                    "startTime": e.get("startTime"),
-                    "endTime": e.get("endTime"),
+                    "title": sanitize_untrusted_text(event.get("title", ""), 80),
+                    "date": event.get("date"),
+                    "startTime": event.get("startTime"),
+                    "endTime": event.get("endTime"),
                 }
-                for e in events
-                if get_intervals_on_date(e, reference_date, is_personal_schedule=False)
+                for event in events[:12]
             ],
-            "personalSchedulesSummary": [
-                {
-                    "memberId": s.get("memberId"),
-                    "entryType": s.get("entryType", "busy"),
-                    "startTime": s.get("startTime"),
-                    "endTime": s.get("endTime"),
-                    "category": s.get("category"),
-                    "title": (
-                        "Private schedule"
-                        if s.get("visibility") in ("private", "busy_only")
-                        else s.get("title")
-                    ),
-                }
-                for s in personal_schedules
-                if get_intervals_on_date(s, reference_date, is_personal_schedule=True)
-            ],
-        },
+        }
+    )
+
+    # LLM NLU extracts intent only; deterministic logic evaluates and proposes.
+    llm_spec = _call_llm_if_configured(
+        sanitize_untrusted_text(instruction, 1000),
+        llm_summary,
         config,
         members,
         events,
@@ -2176,20 +2435,40 @@ def coordinate_natural_language(
         ):
             llm_spec = {**llm_spec, "intent": "assign_task"}
             spec_intent = "assign_task"
-        if spec_intent == "assign_task":
-            return _handle_assignment_request(
-                instruction, lower, members, events, personal_schedules, reference_date, llm_spec
+        if spec_intent == "assign_task" or spec_intent == "availability_query":
+            return _attach_tara_metadata(
+                _handle_assignment_request(
+                    instruction, lower, members, events, personal_schedules, reference_date, llm_spec, tasks=tasks
+                ),
+                active_viewer,
+                members,
             )
+        if spec_intent == "workload_comparison":
+            out = handle_workload_comparison_turn(
+                instruction, active_viewer, members, tasks, events, personal_schedules, reference_date, has_declared_availability
+            )
+            out["engine"] = "google-gemini" if llm_spec.get("_provider") == "gemini" else out["engine"]
+            return _attach_tara_metadata(out, active_viewer, members)
+        if spec_intent == "daily_focus":
+            out = handle_daily_focus_turn(
+                active_viewer, members, tasks, events, personal_schedules, bills, groceries, reference_date, detect_conflicts
+            )
+            out["engine"] = "google-gemini" if llm_spec.get("_provider") == "gemini" else out["engine"]
+            return _attach_tara_metadata(out, active_viewer, members)
         if spec_intent == "reschedule_event":
-            return _handle_reschedule_request(
-                instruction, lower, members, events, personal_schedules, reference_date, llm_spec
+            return _attach_tara_metadata(
+                _handle_reschedule_request(
+                    instruction, lower, members, events, personal_schedules, reference_date, llm_spec
+                ),
+                active_viewer,
+                members,
             )
         if spec_intent == "create_event":
             created = _handle_create_event_spec(
                 llm_spec, members, events, personal_schedules, reference_date
             )
             if created is not None:
-                return created
+                return _attach_tara_metadata(created, active_viewer, members)
         # bill_lookup / schedule_summary / general_question / invalid specs
         # fall through to deterministic handling below.
 

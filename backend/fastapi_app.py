@@ -15,7 +15,6 @@ from .account_deletion import AccountDeletionError, delete_account
 from .config import load_config
 from .coordinator import (
     build_household_availability_overview,
-    coordinate_natural_language,
     detect_conflicts,
     validate_event_update_payload,
     validate_grocery_payload,
@@ -53,6 +52,17 @@ from .permissions import (
     require_permission,
 )
 from .repository import HouseholdRepository
+from .tara_service import (
+    coordinate_tara_request,
+    delete_tara_memory,
+    execute_tara_action_request,
+    list_tara_memories,
+    public_conversation_page,
+    public_turn_page,
+    RateLimitExceeded,
+    save_tara_memory,
+)
+from .tara_memory import resolve_user_key
 from .token_store import SecureTokenStore
 from .whatsapp_service import (
     get_whatsapp_status,
@@ -82,6 +92,20 @@ app.add_middleware(
 class CoordinateRequest(BaseModel):
     instruction: str
     referenceDate: Optional[str] = None
+    conversationId: Optional[str] = None
+    idempotencyKey: Optional[str] = None
+
+
+class TaraMemoryRequest(BaseModel):
+    scope: str = "personal"
+    content: str
+    category: Optional[str] = None
+
+
+class TaraActionRequest(BaseModel):
+    action: Dict[str, Any]
+    decision: str = "confirm"
+    idempotencyKey: Optional[str] = None
 
 
 class SuggestionsScanRequest(BaseModel):
@@ -277,9 +301,10 @@ async def update_profile_preferences(
     preferences = body.get("preferences")
     if not isinstance(preferences, dict):
         raise HTTPException(status_code=400, detail="Preferences must be an object.")
-    date_format = preferences.get("dateFormat", "DD/MM/YYYY")
-    time_format = preferences.get("timeFormat", "12h")
-    notifications = preferences.get("notifications", {})
+    existing_prefs = dict(viewer.get("preferences") or {})
+    date_format = preferences.get("dateFormat", existing_prefs.get("dateFormat", "DD/MM/YYYY"))
+    time_format = preferences.get("timeFormat", existing_prefs.get("timeFormat", "12h"))
+    notifications = preferences.get("notifications", existing_prefs.get("notifications", {}))
     if date_format not in {"DD/MM/YYYY", "MM/DD/YYYY", "YYYY-MM-DD"}:
         raise HTTPException(status_code=400, detail="Invalid date format.")
     if time_format not in {"12h", "24h"}:
@@ -290,12 +315,41 @@ async def update_profile_preferences(
         for key, value in notifications.items()
     ):
         raise HTTPException(status_code=400, detail="Invalid notification preferences.")
-    updated = dict(viewer)
-    updated["preferences"] = {
+
+    if "preferredNickname" in preferences:
+        raw_nick = preferences.get("preferredNickname")
+        if raw_nick is not None and not isinstance(raw_nick, str):
+            raise HTTPException(status_code=400, detail="Preferred nickname must be text.")
+        preferred_nickname = (raw_nick or "").strip()
+        if len(preferred_nickname) > 40:
+            raise HTTPException(status_code=400, detail="Preferred nickname must be 40 characters or fewer.")
+    else:
+        preferred_nickname = str(existing_prefs.get("preferredNickname") or "").strip()
+
+    if "taraIntroDone" in preferences:
+        if not isinstance(preferences.get("taraIntroDone"), bool):
+            raise HTTPException(status_code=400, detail="Invalid Tara onboarding flag.")
+        tara_intro_done = bool(preferences.get("taraIntroDone"))
+    else:
+        tara_intro_done = bool(existing_prefs.get("taraIntroDone", False))
+
+    if "taraMemoryEnabled" in preferences and not isinstance(preferences.get("taraMemoryEnabled"), bool):
+        raise HTTPException(status_code=400, detail="Tara memory preference must be a boolean.")
+    tara_memory_enabled = bool(preferences.get("taraMemoryEnabled", existing_prefs.get("taraMemoryEnabled", True)))
+
+    next_prefs: Dict[str, Any] = {
         "dateFormat": date_format,
         "timeFormat": time_format,
         "notifications": {key: bool(notifications.get(key, True)) for key in allowed_notifications},
     }
+    if preferred_nickname:
+        next_prefs["preferredNickname"] = preferred_nickname
+    if tara_intro_done:
+        next_prefs["taraIntroDone"] = True
+    next_prefs["taraMemoryEnabled"] = tara_memory_enabled
+
+    updated = dict(viewer)
+    updated["preferences"] = next_prefs
     _REPO.put_entity("members", updated, "MEMBER")
     return {"member": updated}
 
@@ -522,22 +576,154 @@ def ai_coordinate(
     if not payload.instruction.strip():
         raise HTTPException(status_code=400, detail="Instruction text is required.")
     ref_date = payload.referenceDate or datetime.now().strftime("%Y-%m-%d")
-    members_by_id = {m["id"]: m for m in bundle["members"]}
-    coord_bundle = dict(bundle)
-    coord_bundle["events"] = [
-        ev
-        for ev in (filter_event_for_viewer(e, viewer, members_by_id) for e in bundle["events"])
-        if ev is not None
-    ]
-    coord_bundle["personalSchedules"] = [
-        sc
-        for sc in (
-            filter_schedule_for_viewer(s, viewer, members_by_id)
-            for s in bundle.get("personalSchedules", [])
+    try:
+        return coordinate_tara_request(
+            _REPO,
+            _CONFIG,
+            payload.instruction,
+            bundle,
+            viewer,
+            x_household_id,
+            ref_date,
+            payload.conversationId,
+            payload.idempotencyKey,
         )
-        if sc is not None
-    ]
-    return coordinate_natural_language(payload.instruction, coord_bundle, ref_date, _CONFIG)
+    except RateLimitExceeded as err:
+        raise HTTPException(status_code=429, detail=str(err))
+    except LookupError as err:
+        raise HTTPException(status_code=404, detail=str(err))
+    except GharPermissionError as err:
+        raise HTTPException(status_code=err.status_code, detail=str(err))
+
+
+@app.get("/api/tara/memories")
+def tara_list_memories(
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    del bundle
+    try:
+        return list_tara_memories(_REPO, _CONFIG, viewer, x_household_id)
+    except GharPermissionError as err:
+        raise HTTPException(status_code=err.status_code, detail=str(err))
+
+
+@app.post("/api/tara/memories")
+def tara_create_memory(
+    payload: TaraMemoryRequest,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    _, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    try:
+        return save_tara_memory(_REPO, _CONFIG, viewer, x_household_id, payload.scope, payload.content, payload.category)
+    except GharPermissionError as err:
+        raise HTTPException(status_code=err.status_code, detail=str(err))
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err))
+
+
+@app.post("/api/tara/actions/confirm")
+def tara_confirm_action(
+    payload: TaraActionRequest,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    try:
+        status, result = execute_tara_action_request(
+            _REPO, _CONFIG, bundle, viewer, x_household_id,
+            payload.action, payload.decision, payload.idempotencyKey or "",
+        )
+    except RateLimitExceeded as err:
+        raise HTTPException(status_code=429, detail=str(err))
+    if status >= 400:
+        raise HTTPException(status_code=status, detail=result.get("error", "Tara could not apply this action."))
+    return result
+
+
+@app.patch("/api/tara/memories/{memory_id}")
+def tara_update_memory(
+    memory_id: str,
+    payload: TaraMemoryRequest,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    _, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    try:
+        return save_tara_memory(_REPO, _CONFIG, viewer, x_household_id, payload.scope, payload.content, payload.category, memory_id)
+    except LookupError as err:
+        raise HTTPException(status_code=404, detail=str(err))
+    except GharPermissionError as err:
+        raise HTTPException(status_code=err.status_code, detail=str(err))
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err))
+
+
+@app.delete("/api/tara/memories/{memory_id}")
+def tara_delete_memory(
+    memory_id: str,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    _, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    try:
+        if not delete_tara_memory(_REPO, _CONFIG, viewer, x_household_id, memory_id):
+            raise HTTPException(status_code=404, detail="Memory not found.")
+        return {"deleted": True, "id": memory_id}
+    except GharPermissionError as err:
+        raise HTTPException(status_code=err.status_code, detail=str(err))
+
+
+@app.get("/api/tara/conversations")
+def tara_list_conversations(
+    limit: int = Query(default=20, ge=1, le=50),
+    offset: int = Query(default=0, ge=0),
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    _, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    user_key = resolve_user_key(viewer, _CONFIG.is_aws_enabled)
+    return public_conversation_page(_REPO.list_conversations(user_key, x_household_id, limit, offset))
+
+
+@app.get("/api/tara/conversations/{conversation_id}/turns")
+def tara_list_conversation_turns(
+    conversation_id: str,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    _, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    user_key = resolve_user_key(viewer, _CONFIG.is_aws_enabled)
+    if not _REPO.get_conversation(user_key, x_household_id, conversation_id):
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return public_turn_page(_REPO.list_conversation_turns(user_key, x_household_id, conversation_id, limit, offset))
+
+
+@app.delete("/api/tara/conversations")
+def tara_clear_conversations(
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    _, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    user_key = resolve_user_key(viewer, _CONFIG.is_aws_enabled)
+    return {"deleted": _REPO.clear_user_conversations(user_key, x_household_id)}
+
+
+@app.delete("/api/tara/conversations/{conversation_id}")
+def tara_delete_conversation(
+    conversation_id: str,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    _, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    user_key = resolve_user_key(viewer, _CONFIG.is_aws_enabled)
+    if not _REPO.delete_conversation(user_key, x_household_id, conversation_id):
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return {"deleted": True, "id": conversation_id}
 
 
 @app.post("/api/ai/suggestions/scan")

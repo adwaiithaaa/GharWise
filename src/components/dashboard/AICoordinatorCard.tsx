@@ -16,6 +16,8 @@ import {
 import { useGharWise } from '../../context/GharWiseContext';
 import { CoordinatorActionResponse } from '../../types';
 import { StatusBadge } from '../common/StatusBadge';
+import { Tara } from '../tara';
+import { useTaraPreferences } from '../tara/TaraExperience';
 
 export const AICoordinatorCard: React.FC<{
   conflictCount?: number;
@@ -23,6 +25,8 @@ export const AICoordinatorCard: React.FC<{
   const {
     suggestions,
     members,
+    currentUser,
+    currentHousehold,
     respondToSuggestion,
     scanCoordinatorSuggestions,
     askCoordinator,
@@ -30,6 +34,7 @@ export const AICoordinatorCard: React.FC<{
     setActiveNav,
     can,
   } = useGharWise();
+  const { preferences: taraPreferences } = useTaraPreferences(currentUser.id, currentHousehold.id);
 
   const [showReasoning, setShowReasoning] = useState(false);
   const [modifyingId, setModifyingId] = useState<string | null>(null);
@@ -75,7 +80,7 @@ export const AICoordinatorCard: React.FC<{
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-base sm:text-lg font-bold text-[#143B26]">
-                  AI Coordinator
+                  Talk to Tara, your AI Coordinator ✨
                 </h2>
                 {pendingSuggestions.length > 0 ? (
                   <StatusBadge
@@ -247,7 +252,7 @@ export const AICoordinatorCard: React.FC<{
             type="text"
             value={quickPrompt}
             onChange={(e) => setQuickPrompt(e.target.value)}
-            placeholder='Try: "Mom has work until 8 PM. Aarav has swimming at 5:30 PM. Dad is free after 5."'
+            placeholder="Ask Tara a question or tell her what you need..."
             className="flex-1 px-4 py-2.5 rounded-xl bg-white/95 border border-[#C6DFCD] text-xs sm:text-sm text-[#1E2B24] placeholder:text-[#7D8C83] focus:outline-none focus:ring-2 focus:ring-[#236B45]/25"
           />
           <button
@@ -259,6 +264,15 @@ export const AICoordinatorCard: React.FC<{
             {loading ? 'Checking...' : 'Coordinate'}
           </button>
         </form>
+
+        {loading && (
+          <div role="status" className="rounded-2xl bg-white/95 border border-[#C6DFCD] px-4 py-3 flex items-center gap-3">
+            <Tara expression="thinking" animation="idle" size="small" animated={taraPreferences.animationsEnabled} />
+            <p className="text-xs sm:text-sm font-semibold text-[#1D5C3B]">
+              Tara is checking household schedules and availability…
+            </p>
+          </div>
+        )}
 
         {/* Live Structured Response Preview */}
         {liveResponse && (

@@ -6,6 +6,7 @@ import { getMemberAvailabilityStatus } from '../../services/coordinatorEngine';
 import { HouseholdRole, ScheduleVisibility } from '../../types';
 import { MemberAvatar } from '../common/Illustrations';
 import { StatusBadge } from '../common/StatusBadge';
+import { TaraCompanion } from '../tara/TaraExperience';
 
 export const FamilyPage: React.FC = () => {
   const {
@@ -75,6 +76,13 @@ export const FamilyPage: React.FC = () => {
             Manage member profiles, household roles, invitations, and individual schedule visibility.
           </p>
         </div>
+
+        <TaraCompanion
+          expression="happy"
+          message={`${members.length} household member${members.length === 1 ? '' : 's'} ${members.length === 1 ? 'is' : 'are'} in ${currentHousehold.name}.`}
+          prompt="Explain how household roles and shared schedules work"
+          actionLabel="Get guidance"
+        />
 
         {/* Invite Code Pill */}
         <div className="flex items-center gap-2 bg-white border border-[#E5DEC9] rounded-2xl px-4 py-2 shadow-sm">

@@ -475,6 +475,11 @@ def build_seed_data() -> Dict[str, Any]:
                 "visibility": "full",
             },
         ],
+        "userMemories": [],
+        "householdMemories": [],
+        "conversations": [],
+        "conversationMessages": [],
+        "idempotencyRecords": [],
     }
 
 
@@ -1015,3 +1020,426 @@ class HouseholdRepository:
                 }
             )
             self._save_local()
+
+    # ------------------------------------------------------------------
+    # Tara 4.0: User memories, household memories, conversations, idempotency
+    # ------------------------------------------------------------------
+
+    def list_user_memories(self, user_key: str) -> List[Dict[str, Any]]:
+        if not user_key:
+            return []
+        if self.config.is_aws_enabled:
+            from boto3.dynamodb.conditions import Key  # type: ignore
+
+            items = self._query_all(
+                KeyConditionExpression=Key("PK").eq(f"USER#{user_key}")
+            )
+            return [
+                _strip_ddb_keys(i)
+                for i in items
+                if str(i.get("SK", "")).startswith("UMEM#")
+            ]
+        with self._lock:
+            return [
+                dict(m)
+                for m in self._data.get("userMemories", [])
+                if m.get("userKey") == user_key
+            ]
+
+    def get_user_memory(self, user_key: str, memory_id: str) -> Optional[Dict[str, Any]]:
+        if not user_key or not memory_id:
+            return None
+        if self.config.is_aws_enabled:
+            raw = self._get_table().get_item(
+                Key={"PK": f"USER#{user_key}", "SK": f"UMEM#{memory_id}"}
+            ).get("Item")
+            return _strip_ddb_keys(raw) if raw else None
+        with self._lock:
+            return next(
+                (
+                    dict(m)
+                    for m in self._data.get("userMemories", [])
+                    if m.get("id") == memory_id and m.get("userKey") == user_key
+                ),
+                None,
+            )
+
+    def put_user_memory(self, user_key: str, memory: Dict[str, Any]) -> Dict[str, Any]:
+        record = {**memory, "userKey": user_key, "scope": "personal"}
+        if self.config.is_aws_enabled:
+            item = _to_ddb_value(dict(record))
+            item["PK"] = f"USER#{user_key}"
+            item["SK"] = f"UMEM#{record['id']}"
+            self._get_table().put_item(Item=item)
+            return record
+        with self._lock:
+            items = self._data.setdefault("userMemories", [])
+            idx = next(
+                (
+                    i
+                    for i, x in enumerate(items)
+                    if x.get("id") == record["id"] and x.get("userKey") == user_key
+                ),
+                None,
+            )
+            if idx is not None:
+                items[idx] = record
+            else:
+                items.append(record)
+            self._save_local()
+            return record
+
+    def delete_user_memory(self, user_key: str, memory_id: str) -> bool:
+        if not user_key or not memory_id:
+            return False
+        if self.config.is_aws_enabled:
+            existing = self.get_user_memory(user_key, memory_id)
+            if not existing:
+                return False
+            self._get_table().delete_item(
+                Key={"PK": f"USER#{user_key}", "SK": f"UMEM#{memory_id}"}
+            )
+            return True
+        with self._lock:
+            items = self._data.get("userMemories", [])
+            remaining = [
+                x
+                for x in items
+                if not (x.get("id") == memory_id and x.get("userKey") == user_key)
+            ]
+            deleted = len(remaining) != len(items)
+            if deleted:
+                self._data["userMemories"] = remaining
+                self._save_local()
+            return deleted
+
+    def list_household_memories(self, household_id: str) -> List[Dict[str, Any]]:
+        if not household_id:
+            return []
+        if self.config.is_aws_enabled:
+            from boto3.dynamodb.conditions import Key  # type: ignore
+
+            items = self._query_all(
+                KeyConditionExpression=Key("PK").eq(f"HOUSEHOLD#{household_id}")
+            )
+            return [
+                _strip_ddb_keys(i)
+                for i in items
+                if str(i.get("SK", "")).startswith("HHMEM#")
+            ]
+        with self._lock:
+            return [
+                dict(m)
+                for m in self._data.get("householdMemories", [])
+                if m.get("householdId") == household_id
+            ]
+
+    def get_household_memory(
+        self, household_id: str, memory_id: str
+    ) -> Optional[Dict[str, Any]]:
+        return self.get_entity("householdMemories", household_id, memory_id, "HHMEM")
+
+    def put_household_memory(
+        self, household_id: str, memory: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        record = {**memory, "householdId": household_id, "scope": "household"}
+        return self.put_entity("householdMemories", record, "HHMEM")
+
+    def delete_household_memory(self, household_id: str, memory_id: str) -> bool:
+        return self.delete_entity("householdMemories", household_id, memory_id, "HHMEM")
+
+    def list_conversations(
+        self,
+        user_key: str,
+        household_id: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        if not user_key:
+            return {"conversations": [], "total": 0, "nextOffset": None}
+        if self.config.is_aws_enabled:
+            from boto3.dynamodb.conditions import Key  # type: ignore
+
+            items = self._query_all(
+                KeyConditionExpression=Key("PK").eq(f"USER#{user_key}")
+            )
+            prefix = f"CONV#{household_id}#" if household_id else "CONV#"
+            rows = [
+                _strip_ddb_keys(i)
+                for i in items
+                if str(i.get("SK", "")).startswith(prefix)
+            ]
+        else:
+            with self._lock:
+                rows = [
+                    dict(c)
+                    for c in self._data.get("conversations", [])
+                    if c.get("userKey") == user_key
+                    and (household_id is None or c.get("householdId") == household_id)
+                ]
+        rows.sort(key=lambda c: str(c.get("updatedAt") or ""), reverse=True)
+        total = len(rows)
+        safe_limit = max(1, min(50, int(limit or 20)))
+        safe_offset = max(0, int(offset or 0))
+        page = rows[safe_offset : safe_offset + safe_limit]
+        next_offset = safe_offset + safe_limit if safe_offset + safe_limit < total else None
+        return {"conversations": page, "total": total, "nextOffset": next_offset}
+
+    def get_conversation(
+        self, user_key: str, household_id: str, conversation_id: str
+    ) -> Optional[Dict[str, Any]]:
+        if not user_key or not household_id or not conversation_id:
+            return None
+        if self.config.is_aws_enabled:
+            raw = self._get_table().get_item(
+                Key={
+                    "PK": f"USER#{user_key}",
+                    "SK": f"CONV#{household_id}#{conversation_id}",
+                }
+            ).get("Item")
+            if not raw:
+                return None
+            clean = _strip_ddb_keys(raw)
+            if clean.get("userKey") != user_key or clean.get("householdId") != household_id:
+                return None
+            return clean
+        with self._lock:
+            return next(
+                (
+                    dict(c)
+                    for c in self._data.get("conversations", [])
+                    if c.get("id") == conversation_id
+                    and c.get("userKey") == user_key
+                    and c.get("householdId") == household_id
+                ),
+                None,
+            )
+
+    def put_conversation(self, conversation: Dict[str, Any]) -> Dict[str, Any]:
+        user_key = conversation["userKey"]
+        household_id = conversation["householdId"]
+        conv_id = conversation["id"]
+        if self.config.is_aws_enabled:
+            item = _to_ddb_value(dict(conversation))
+            item["PK"] = f"USER#{user_key}"
+            item["SK"] = f"CONV#{household_id}#{conv_id}"
+            self._get_table().put_item(Item=item)
+            return conversation
+        with self._lock:
+            items = self._data.setdefault("conversations", [])
+            idx = next(
+                (
+                    i
+                    for i, x in enumerate(items)
+                    if x.get("id") == conv_id
+                    and x.get("userKey") == user_key
+                    and x.get("householdId") == household_id
+                ),
+                None,
+            )
+            if idx is not None:
+                items[idx] = conversation
+            else:
+                items.append(conversation)
+            self._save_local()
+            return conversation
+
+    def list_conversation_turns(
+        self,
+        user_key: str,
+        household_id: str,
+        conversation_id: str,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        if not user_key or not household_id or not conversation_id:
+            return {"turns": [], "total": 0, "nextOffset": None}
+        if self.config.is_aws_enabled:
+            from boto3.dynamodb.conditions import Key  # type: ignore
+
+            items = self._query_all(
+                KeyConditionExpression=Key("PK").eq(
+                    f"CONV#{household_id}#{conversation_id}"
+                )
+            )
+            rows = [
+                _strip_ddb_keys(i)
+                for i in items
+                if str(i.get("SK", "")).startswith("MSG#")
+                and i.get("userKey") == user_key
+                and i.get("householdId") == household_id
+            ]
+        else:
+            with self._lock:
+                rows = [
+                    dict(t)
+                    for t in self._data.get("conversationMessages", [])
+                    if t.get("conversationId") == conversation_id
+                    and t.get("userKey") == user_key
+                    and t.get("householdId") == household_id
+                ]
+        rows.sort(key=lambda t: str(t.get("createdAt") or ""))
+        total = len(rows)
+        safe_limit = max(1, min(100, int(limit or 50)))
+        safe_offset = max(0, int(offset or 0))
+        page = rows[safe_offset : safe_offset + safe_limit]
+        next_offset = safe_offset + safe_limit if safe_offset + safe_limit < total else None
+        return {"turns": page, "total": total, "nextOffset": next_offset}
+
+    def put_conversation_turn(self, turn: Dict[str, Any]) -> Dict[str, Any]:
+        household_id = turn["householdId"]
+        conv_id = turn["conversationId"]
+        turn_id = turn["id"]
+        created_at = str(turn.get("createdAt") or "")
+        if self.config.is_aws_enabled:
+            item = _to_ddb_value(dict(turn))
+            item["PK"] = f"CONV#{household_id}#{conv_id}"
+            item["SK"] = f"MSG#{created_at}#{turn_id}"
+            self._get_table().put_item(Item=item)
+            return turn
+        with self._lock:
+            items = self._data.setdefault("conversationMessages", [])
+            idx = next((i for i, x in enumerate(items) if x.get("id") == turn_id), None)
+            if idx is not None:
+                items[idx] = turn
+            else:
+                items.append(turn)
+            self._save_local()
+            return turn
+
+    def delete_conversation(
+        self, user_key: str, household_id: str, conversation_id: str
+    ) -> bool:
+        conv = self.get_conversation(user_key, household_id, conversation_id)
+        if not conv:
+            return False
+        if self.config.is_aws_enabled:
+            from boto3.dynamodb.conditions import Key  # type: ignore
+
+            table = self._get_table()
+            msg_items = self._query_all(
+                KeyConditionExpression=Key("PK").eq(
+                    f"CONV#{household_id}#{conversation_id}"
+                )
+            )
+            for msg in msg_items:
+                if msg.get("userKey") == user_key:
+                    table.delete_item(Key={"PK": msg["PK"], "SK": msg["SK"]})
+            table.delete_item(
+                Key={
+                    "PK": f"USER#{user_key}",
+                    "SK": f"CONV#{household_id}#{conversation_id}",
+                }
+            )
+            return True
+        with self._lock:
+            convs = self._data.get("conversations", [])
+            self._data["conversations"] = [
+                c
+                for c in convs
+                if not (
+                    c.get("id") == conversation_id
+                    and c.get("userKey") == user_key
+                    and c.get("householdId") == household_id
+                )
+            ]
+            msgs = self._data.get("conversationMessages", [])
+            self._data["conversationMessages"] = [
+                m
+                for m in msgs
+                if not (
+                    m.get("conversationId") == conversation_id
+                    and m.get("userKey") == user_key
+                    and m.get("householdId") == household_id
+                )
+            ]
+            self._save_local()
+            return True
+
+    def clear_user_conversations(
+        self, user_key: str, household_id: Optional[str] = None
+    ) -> int:
+        count = 0
+        # Always delete the first page because deleting rows changes offset pagination.
+        while True:
+            listed = self.list_conversations(user_key, household_id=household_id, limit=50, offset=0)
+            page = listed["conversations"]
+            if not page:
+                break
+            deleted_on_page = 0
+            for conv in page:
+                if self.delete_conversation(user_key, conv["householdId"], conv["id"]):
+                    count += 1
+                    deleted_on_page += 1
+            if not deleted_on_page:
+                break
+        return count
+
+    def get_idempotency_record(
+        self, user_key: str, household_id: str, idempotency_key: str
+    ) -> Optional[Dict[str, Any]]:
+        if not user_key or not household_id or not idempotency_key:
+            return None
+        if self.config.is_aws_enabled:
+            raw = self._get_table().get_item(
+                Key={
+                    "PK": f"IDEMP#{user_key}#{household_id}",
+                    "SK": f"REQ#{idempotency_key}",
+                }
+            ).get("Item")
+            if not raw:
+                return None
+            record = _strip_ddb_keys(raw)
+            if record.get("expiresAt") and str(record["expiresAt"]) <= datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"):
+                self._get_table().delete_item(Key={"PK": f"IDEMP#{user_key}#{household_id}", "SK": f"REQ#{idempotency_key}"})
+                return None
+            return record
+        with self._lock:
+            record = next(
+                (
+                    dict(r)
+                    for r in self._data.get("idempotencyRecords", [])
+                    if r.get("userKey") == user_key
+                    and r.get("householdId") == household_id
+                    and r.get("idempotencyKey") == idempotency_key
+                ),
+                None,
+            )
+            if record and record.get("expiresAt") and str(record["expiresAt"]) <= datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"):
+                self._data["idempotencyRecords"] = [
+                    item for item in self._data.get("idempotencyRecords", [])
+                    if not (item.get("userKey") == user_key and item.get("householdId") == household_id and item.get("idempotencyKey") == idempotency_key)
+                ]
+                self._save_local()
+                return None
+            return record
+
+    def put_idempotency_record(
+        self,
+        user_key: str,
+        household_id: str,
+        idempotency_key: str,
+        response_payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        record = {
+            "id": idempotency_key,
+            "userKey": user_key,
+            "householdId": household_id,
+            "idempotencyKey": idempotency_key,
+            "response": response_payload,
+            "createdAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "expiresAt": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat().replace("+00:00", "Z"),
+        }
+        if self.config.is_aws_enabled:
+            item = _to_ddb_value(dict(record))
+            item["PK"] = f"IDEMP#{user_key}#{household_id}"
+            item["SK"] = f"REQ#{idempotency_key}"
+            self._get_table().put_item(Item=item)
+            return record
+        with self._lock:
+            records = self._data.setdefault("idempotencyRecords", [])
+            records.append(record)
+            if len(records) > 200:
+                self._data["idempotencyRecords"] = records[-200:]
+            self._save_local()
+            return record

@@ -11,6 +11,13 @@ import {
   apiRequest,
   checkHealth,
   coordinateApi,
+  listTaraMemoriesApi,
+  createTaraMemoryApi,
+  updateTaraMemoryApi,
+  deleteTaraMemoryApi,
+  listTaraConversationsApi,
+  listTaraConversationTurnsApi,
+  clearTaraConversationsApi,
   scanSuggestionsApi,
   confirmSuggestionApi,
   createEventApi,
@@ -256,6 +263,24 @@ describe('GharWise Centralized API Client & Demo Mode Compatibility', () => {
       ['https://api.example.test/prod/api/events/e1', 'PATCH'],
       ['https://api.example.test/prod/api/tasks/task-1', 'PATCH'],
     ]);
+  });
+
+  it('wires owner-scoped Tara memory and conversation APIs and sends coordinator continuity keys', async () => {
+    vi.stubEnv('VITE_USE_API', 'true');
+    vi.stubEnv('VITE_API_BASE_URL', 'https://api.example.test/prod');
+    mockFetchAuthSession.mockResolvedValue({ tokens: { idToken: { toString: () => 'jwt-tara' } } });
+    const mockFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ personal: [], household: [], canManageHousehold: true, conversations: [], turns: [], total: 0, nextOffset: null }), { status: 200 }));
+    vi.stubGlobal('fetch', mockFetch);
+    await coordinateApi('Follow up', '2026-12-20', 'hh-1', 'conv-1', 'request-1');
+    await listTaraMemoriesApi('hh-1');
+    await createTaraMemoryApi({ scope: 'personal', content: 'Tea in the morning' }, 'hh-1');
+    await updateTaraMemoryApi('mem-1', { scope: 'personal', content: 'Tea before work' }, 'hh-1');
+    await deleteTaraMemoryApi('mem-1', 'hh-1');
+    await listTaraConversationsApi('hh-1');
+    await listTaraConversationTurnsApi('conv-1', 'hh-1');
+    await clearTaraConversationsApi('hh-1');
+    expect(JSON.parse(mockFetch.mock.calls[0][1].body)).toMatchObject({ conversationId: 'conv-1', idempotencyKey: 'request-1' });
+    expect(mockFetch.mock.calls.map((call) => call[1].method || 'GET')).toEqual(['POST', 'GET', 'POST', 'PATCH', 'DELETE', 'GET', 'GET', 'DELETE']);
   });
 
   it('uses DELETE on the existing task resource', async () => {

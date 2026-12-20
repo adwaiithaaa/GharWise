@@ -2201,3 +2201,218 @@ def test_aws_family_profile_preferences_privacy_and_notification_persistence():
         assert child_task["statusCode"] == 403
     finally:
         lh._CONFIG, lh._REPO = old_cfg, old_repo
+
+
+def test_aws_tara_memory_and_conversation_endpoints_enforce_owner_and_household_scope():
+    table = FakeDynamoTable()
+    cfg = _aws_config()
+    repo, old_cfg, old_repo = _with_aws_lambda(cfg, table)
+    try:
+        created = json.loads(lh.lambda_handler(_jwt_event(
+            "POST", "/api/households", sub="tara-admin", name="Tara Admin",
+            body={"name": "Tara Test Home"},
+        ))["body"])
+        household = created["household"]
+        admin = created["member"]
+        joined = json.loads(lh.lambda_handler(_jwt_event(
+            "POST", "/api/households/join", sub="tara-member", name="Tara Member",
+            body={"inviteCode": household["inviteCode"], "role": "Member"},
+        ))["body"])
+        member = joined["member"]
+
+        personal = lh.lambda_handler(_jwt_event(
+            "POST", "/api/tara/memories", sub="tara-admin",
+            body={"scope": "personal", "content": "I prefer tea in the morning"},
+            headers={"Origin": "http://localhost:5173", "X-Household-Id": household["id"]},
+        ))
+        assert personal["statusCode"] == 200
+        personal_id = json.loads(personal["body"])["memory"]["id"]
+        shared = lh.lambda_handler(_jwt_event(
+            "POST", "/api/tara/memories", sub="tara-admin",
+            body={"scope": "household", "content": "Sunday morning grocery run"},
+            headers={"Origin": "http://localhost:5173", "X-Household-Id": household["id"]},
+        ))
+        assert shared["statusCode"] == 200
+        shared_id = json.loads(shared["body"])["memory"]["id"]
+
+        member_memories = json.loads(lh.lambda_handler(_jwt_event(
+            "GET", "/api/tara/memories", sub="tara-member",
+            headers={"Origin": "http://localhost:5173", "X-Household-Id": household["id"]},
+        ))["body"])
+        assert member_memories["personal"] == []
+        assert [item["id"] for item in member_memories["household"]] == [shared_id]
+        assert "userKey" not in member_memories["household"][0]
+
+        denied_shared_delete = lh.lambda_handler(_jwt_event(
+            "DELETE", f"/api/tara/memories/{shared_id}", sub="tara-member",
+            headers={"Origin": "http://localhost:5173", "X-Household-Id": household["id"]},
+        ))
+        assert denied_shared_delete["statusCode"] == 403
+        denied_personal_delete = lh.lambda_handler(_jwt_event(
+            "DELETE", f"/api/tara/memories/{personal_id}", sub="tara-member",
+            headers={"Origin": "http://localhost:5173", "X-Household-Id": household["id"]},
+        ))
+        assert denied_personal_delete["statusCode"] == 404
+
+        response = lh.lambda_handler(_jwt_event(
+            "POST", "/api/ai/coordinate", sub="tara-admin",
+            body={"instruction": "What should I focus on today?", "idempotencyKey": "tara-request-1"},
+            headers={"Origin": "http://localhost:5173", "X-Household-Id": household["id"]},
+        ))
+        assert response["statusCode"] == 200
+        result = json.loads(response["body"])
+        assert result["conversationId"]
+        listed = json.loads(lh.lambda_handler(_jwt_event(
+            "GET", "/api/tara/conversations", sub="tara-admin",
+            headers={"Origin": "http://localhost:5173", "X-Household-Id": household["id"]},
+        ))["body"])
+        assert listed["total"] == 1
+        assert "userKey" not in listed["conversations"][0]
+        turns = json.loads(lh.lambda_handler(_jwt_event(
+            "GET", f"/api/tara/conversations/{result['conversationId']}/turns", sub="tara-admin",
+            headers={"Origin": "http://localhost:5173", "X-Household-Id": household["id"]},
+        ))["body"])
+        assert turns["total"] == 1
+        assert turns["turns"][0]["userMessage"] == "What should I focus on today?"
+        assert "userKey" not in turns["turns"][0]
+
+        cross_owner_read = lh.lambda_handler(_jwt_event(
+            "GET", f"/api/tara/conversations/{result['conversationId']}/turns", sub="tara-member",
+            headers={"Origin": "http://localhost:5173", "X-Household-Id": household["id"]},
+        ))
+        assert cross_owner_read["statusCode"] == 404
+        assert member["role"] == "Member"
+
+        confirmed_action = lh.lambda_handler(_jwt_event(
+            "POST", "/api/tara/actions/confirm", sub="tara-admin",
+            body={"action": {"type": "create_task", "title": "Prepare birthday list", "assignedToId": admin["id"], "dueDate": "2026-12-27"}, "decision": "confirm", "idempotencyKey": "action-one"},
+            headers={"Origin": "http://localhost:5173", "X-Household-Id": household["id"]},
+        ))
+        assert confirmed_action["statusCode"] == 200
+        created_action = json.loads(confirmed_action["body"])
+        assert created_action["applied"] is True
+        assert created_action["createdTask"]["title"] == "Prepare birthday list"
+        duplicate_action = lh.lambda_handler(_jwt_event(
+            "POST", "/api/tara/actions/confirm", sub="tara-admin",
+            body={"action": {"type": "create_task", "title": "Prepare birthday list", "assignedToId": admin["id"], "dueDate": "2026-12-27"}, "decision": "confirm", "idempotencyKey": "action-one"},
+            headers={"Origin": "http://localhost:5173", "X-Household-Id": household["id"]},
+        ))
+        assert json.loads(duplicate_action["body"])["createdTask"]["id"] == created_action["createdTask"]["id"]
+        unauthorized_assignment = lh.lambda_handler(_jwt_event(
+            "POST", "/api/tara/actions/confirm", sub="tara-member",
+            body={"action": {"type": "create_task", "title": "Private task", "assignedToId": admin["id"]}, "decision": "confirm", "idempotencyKey": "action-two"},
+            headers={"Origin": "http://localhost:5173", "X-Household-Id": household["id"]},
+        ))
+        assert unauthorized_assignment["statusCode"] == 403
+    finally:
+        lh._CONFIG, lh._REPO = old_cfg, old_repo
+
+
+def test_aws_tara_nickname_persistence_isolation_and_cross_household_sync():
+    table = FakeDynamoTable()
+    cfg = _aws_config()
+    repo, old_cfg, old_repo = _with_aws_lambda(cfg, table)
+    try:
+        created = json.loads(lh.lambda_handler(_jwt_event(
+            "POST", "/api/households", sub="sub-admin", email="admin@test.dev", name="Adwaitha Sivaraj",
+            body={"name": "Sivaraj Home"},
+        ))["body"])
+        hh = created["household"]
+        admin = created["member"]
+
+        joined = json.loads(lh.lambda_handler(_jwt_event(
+            "POST", "/api/households/join", sub="sub-buddy", email="rohan@test.dev", name="Rohan Sivaraj",
+            body={"inviteCode": hh["inviteCode"]},
+        ))["body"])
+        buddy = joined["member"]
+
+        # Admin sets their own Tara nickname
+        res_admin = lh.lambda_handler(_jwt_event(
+            "PATCH", "/api/profile/preferences", sub="sub-admin",
+            body={"preferences": {
+                "dateFormat": "DD/MM/YYYY",
+                "timeFormat": "12h",
+                "notifications": {"taskAssignments": True, "calendarUpdates": True, "reminders": True},
+                "preferredNickname": "Addy",
+                "taraIntroDone": True,
+            }},
+        ))
+        assert res_admin["statusCode"] == 200
+        admin_updated = json.loads(res_admin["body"])["member"]
+        assert admin_updated["preferences"]["preferredNickname"] == "Addy"
+        assert admin_updated["preferences"]["taraIntroDone"] is True
+        # Real identity fields remain untouched
+        assert admin_updated["name"] == "Adwaitha Sivaraj"
+        assert admin_updated["displayName"] == "Adwaitha Sivaraj"
+        assert admin_updated["email"] == "admin@test.dev"
+        assert admin_updated["cognitoSub"] == "sub-admin"
+
+        # Buddy signs in on a fresh workspace load: must NOT receive Admin's nickname
+        buddy_ws = json.loads(lh.lambda_handler(_jwt_event("GET", "/api/workspace", sub="sub-buddy"))["body"])
+        assert buddy_ws["currentMember"]["id"] == buddy["id"]
+        assert not (buddy_ws["currentMember"].get("preferences") or {}).get("preferredNickname")
+
+        # Buddy sets their own nickname
+        res_buddy = lh.lambda_handler(_jwt_event(
+            "PATCH", "/api/profile/preferences", sub="sub-buddy",
+            body={"preferences": {"preferredNickname": "Ro", "taraIntroDone": True}},
+        ))
+        assert res_buddy["statusCode"] == 200
+        buddy_updated = json.loads(res_buddy["body"])["member"]
+        assert buddy_updated["preferences"]["preferredNickname"] == "Ro"
+        assert buddy_updated["name"] == "Rohan Sivaraj"
+        assert buddy_updated["email"] == "rohan@test.dev"
+
+        # Admin's nickname remains intact (zero cross-user leakage)
+        admin_ws = json.loads(lh.lambda_handler(_jwt_event("GET", "/api/workspace", sub="sub-admin"))["body"])
+        assert admin_ws["currentMember"]["preferences"]["preferredNickname"] == "Addy"
+
+        # Updating date/time preferences without re-sending preferredNickname preserves it
+        res_keep = lh.lambda_handler(_jwt_event(
+            "PATCH", "/api/profile/preferences", sub="sub-buddy",
+            body={"preferences": {"dateFormat": "YYYY-MM-DD", "timeFormat": "24h", "notifications": {"taskAssignments": True, "calendarUpdates": True, "reminders": False}}},
+        ))
+        assert res_keep["statusCode"] == 200
+        kept_member = json.loads(res_keep["body"])["member"]
+        assert kept_member["preferences"]["preferredNickname"] == "Ro"
+        assert kept_member["preferences"]["taraIntroDone"] is True
+
+        # Reject overly long nickname (>40 chars)
+        too_long = lh.lambda_handler(_jwt_event(
+            "PATCH", "/api/profile/preferences", sub="sub-buddy",
+            body={"preferences": {"preferredNickname": "x" * 41}},
+        ))
+        assert too_long["statusCode"] == 400
+
+        # Buddy creates a second household -> personal nickname inherits onto new membership
+        hh2 = json.loads(lh.lambda_handler(_jwt_event(
+            "POST", "/api/households", sub="sub-buddy", email="rohan@test.dev", name="Rohan Sivaraj",
+            body={"name": "Weekend Cabin"},
+        ))["body"])
+        assert hh2["member"]["preferences"]["preferredNickname"] == "Ro"
+
+        # Clearing Buddy's nickname in household 1 syncs across Buddy's memberships but never Admin's
+        cleared = lh.lambda_handler(_jwt_event(
+            "PATCH", "/api/profile/preferences", sub="sub-buddy",
+            headers={"Origin": "http://localhost:5173", "X-Household-Id": hh["id"]},
+            body={"preferences": {"preferredNickname": ""}},
+        ))
+        assert cleared["statusCode"] == 200
+        assert "preferredNickname" not in json.loads(cleared["body"])["member"]["preferences"]
+        buddy_ws2 = json.loads(lh.lambda_handler(
+            _jwt_event(
+                "GET", "/api/workspace", sub="sub-buddy",
+                headers={"Origin": "http://localhost:5173", "X-Household-Id": hh2["household"]["id"]},
+            )
+        )["body"])
+        assert "preferredNickname" not in buddy_ws2["currentMember"]["preferences"]
+        admin_ws_after = json.loads(lh.lambda_handler(
+            _jwt_event(
+                "GET", "/api/workspace", sub="sub-admin",
+                headers={"Origin": "http://localhost:5173", "X-Household-Id": hh["id"]},
+            )
+        )["body"])
+        assert admin_ws_after["currentMember"]["preferences"]["preferredNickname"] == "Addy"
+        assert admin_ws_after["currentMember"]["id"] == admin["id"]
+    finally:
+        lh._CONFIG, lh._REPO = old_cfg, old_repo

@@ -73,6 +73,8 @@ import {
   updateProfileApi,
   updatePreferencesApi,
   markNotificationsReadApi,
+  createTaraMemoryApi,
+  confirmTaraActionApi,
   regenerateHouseholdInviteApi,
   uploadFileToS3PresignedUrl,
   WorkspaceResponse,
@@ -197,9 +199,10 @@ interface GharWiseContextValue {
     overrideMemberId?: string
   ) => Promise<boolean>;
   scanCoordinatorSuggestions: () => Promise<number>;
-  askCoordinator: (instruction: string) => Promise<CoordinatorActionResponse>;
+  askCoordinator: (instruction: string, conversationId?: string, idempotencyKey?: string) => Promise<CoordinatorActionResponse>;
   commitCoordinatorAction: (
-    action: NonNullable<CoordinatorActionResponse['proposedAction']>
+    action: NonNullable<CoordinatorActionResponse['proposedAction']>,
+    idempotencyKey?: string
   ) => Promise<boolean>;
 
   // Calendar
@@ -1303,11 +1306,12 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return additions.length;
   };
 
-  const askCoordinator = async (instruction: string): Promise<CoordinatorActionResponse> => {
+  const askCoordinator = async (instruction: string, conversationId?: string, idempotencyKey?: string): Promise<CoordinatorActionResponse> => {
     const today = getTodayISO();
+    const requestKey = idempotencyKey || `tara-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
     if (isApiMode) {
       try {
-        return await coordinateApi(instruction, today, selectedHeaderHouseholdId);
+        return await coordinateApi(instruction, today, selectedHeaderHouseholdId, conversationId, requestKey);
       } catch (err) {
         const msg = await handleApiFailure(err, 'Failed to query AI Family Coordinator.');
         throw new Error(msg);
@@ -1323,7 +1327,7 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             'X-Demo-User-Id': currentUser.id,
             'X-Household-Id': currentHousehold.id,
           },
-          body: JSON.stringify({ instruction, referenceDate: today }),
+          body: JSON.stringify({ instruction, referenceDate: today, conversationId, idempotencyKey: requestKey }),
         });
         if (res.ok) {
           return await res.json();
@@ -1343,9 +1347,62 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const commitCoordinatorAction = async (
-    action: NonNullable<CoordinatorActionResponse['proposedAction']>
+    action: NonNullable<CoordinatorActionResponse['proposedAction']>,
+    idempotencyKey?: string
   ): Promise<boolean> => {
     const today = getTodayISO();
+    if (isApiMode || API_BASE) {
+      try {
+        const key = idempotencyKey || `action-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
+        const result = await confirmTaraActionApi(action, key, selectedHeaderHouseholdId, currentUser.id);
+        if (!result.applied) {
+          if (result.error) pushToast(result.error, 'warning');
+          return false;
+        }
+        setStore((previous) => {
+          const nextEvents = [result.createdEvent, result.updatedEvent].filter((item): item is CalendarEvent => Boolean(item));
+          const nextTasks = [...(result.createdTasks || []), ...(result.createdTask ? [result.createdTask] : []), ...(result.updatedTask ? [result.updatedTask] : [])];
+          const nextGroceries = result.createdGroceries || [];
+          return {
+            ...previous,
+            events: result.createdEvent
+              ? [result.createdEvent, ...previous.events.filter((item) => item.id !== result.createdEvent?.id)]
+              : nextEvents.length ? previous.events.map((item) => nextEvents.find((next) => next.id === item.id) || item) : previous.events,
+            tasks: [...nextTasks.filter((item) => !previous.tasks.some((existing) => existing.id === item.id)), ...previous.tasks.map((item) => nextTasks.find((next) => next.id === item.id) || item)],
+            groceries: [...nextGroceries.filter((item) => !previous.groceries.some((existing) => existing.id === item.id)), ...previous.groceries],
+            notifications: result.notification && !previous.notifications.some((item) => item.id === result.notification?.id) ? [result.notification, ...previous.notifications] : previous.notifications,
+          };
+        });
+        pushToast(result.message || 'Tara confirmed the action.');
+        return true;
+      } catch (err) {
+        await handleApiFailure(err, 'Tara could not apply that action. Please review the latest household data and try again.');
+        return false;
+      }
+    }
+    if (action.type === 'save_memory') {
+      if (!action.memoryContent || !action.memoryScope) return false;
+      try {
+        if (isApiMode) {
+          await createTaraMemoryApi({ scope: action.memoryScope, content: action.memoryContent }, selectedHeaderHouseholdId, currentUser.id);
+          pushToast('Tara saved that memory', 'success');
+          return true;
+        }
+        if (API_BASE) {
+          const response = await fetch(`${API_BASE}/api/tara/memories`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Demo-User-Id': currentUser.id, 'X-Household-Id': currentHousehold.id },
+            body: JSON.stringify({ scope: action.memoryScope, content: action.memoryContent }),
+          });
+          if (!response.ok) return false;
+          pushToast('Tara saved that memory', 'success');
+          return true;
+        }
+      } catch (error) {
+        pushToast(error instanceof Error ? error.message : 'Could not save Tara memory', 'warning');
+      }
+      return false;
+    }
     if (action.type === 'reschedule_event' && action.eventId) {
       if (!can('confirm_ai_suggestion')) return false;
       const event = allHouseholdEvents.find((item) => item.id === action.eventId);
@@ -1886,6 +1943,9 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           tasks: prev.tasks.map((task) => task.id === taskId ? result.task : task),
         }));
         pushToast(status === 'Completed' ? `Completed "${result.task.title}"` : `Reopened "${result.task.title}"`, 'success');
+        if (status === 'Completed' && typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('gharwise:tara-celebrate', { detail: { reason: 'task_completed', title: result.task.title } }));
+        }
         return true;
       } catch (err) {
         if (err instanceof ApiError && err.status === 400) {
@@ -1906,6 +1966,9 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       ...prev,
       tasks: prev.tasks.map((task) => task.id === taskId ? { ...task, status } : task),
     }));
+    if (status === 'Completed' && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('gharwise:tara-celebrate', { detail: { reason: 'task_completed', title: existing.title } }));
+    }
     return true;
   };
 
@@ -1917,6 +1980,9 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const result = await updateTaskApi(taskId, { accepted: true }, selectedHeaderHouseholdId);
         setStore((prev) => ({ ...prev, tasks: prev.tasks.map((item) => item.id === taskId ? result.task : item) }));
         pushToast('Task accepted!');
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('gharwise:tara-celebrate', { detail: { reason: 'task_accepted', title: result.task.title } }));
+        }
         return true;
       } catch (err) {
         await handleApiFailure(err, 'Could not accept task assignment.');
@@ -1928,6 +1994,9 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       tasks: prev.tasks.map((t) => (t.id === taskId ? { ...t, accepted: true } : t)),
     }));
     pushToast('Task accepted!');
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('gharwise:tara-celebrate', { detail: { reason: 'task_accepted', title: task.title } }));
+    }
     return true;
   };
 

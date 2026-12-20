@@ -1,10 +1,26 @@
-import { AccountPreferences } from '../types';
+import { AccountPreferences, HouseholdMember } from '../types';
 
 export const DEFAULT_ACCOUNT_PREFERENCES: AccountPreferences = {
   dateFormat: 'DD/MM/YYYY',
   timeFormat: '12h',
   notifications: { taskAssignments: true, calendarUpdates: true, reminders: true },
 };
+
+export function normalizePreferredNickname(value?: string | null): string {
+  return (value || '').trim().slice(0, 40);
+}
+
+/** Resolve the active user's personal Tara nickname without leaking another household member's nickname. */
+export function getPreferredNickname(
+  member?: Pick<HouseholdMember, 'preferences' | 'displayName' | 'name'> | null,
+  fallbackName?: string
+): string {
+  const custom = normalizePreferredNickname(member?.preferences?.preferredNickname);
+  if (custom) return custom;
+  const full = (member?.displayName || member?.name || fallbackName || '').trim();
+  if (!full) return 'there';
+  return full.split(/\s+/)[0] || full;
+}
 
 export function formatTimeForPreference(value: string, preference: AccountPreferences['timeFormat']): string {
   const match = /^(\d{2}):(\d{2})$/.exec(value);

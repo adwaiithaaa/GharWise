@@ -5,48 +5,47 @@ import {
   Bell,
   Calendar,
   CalendarClock,
+  CalendarDays,
   CalendarPlus,
   Check,
   CheckSquare,
   FileText,
   FileUp,
+  Lightbulb,
   Link2,
   Mail,
   MessageCircle,
   Plus,
-  Receipt,
   ShoppingBasket,
   Sparkles,
 } from 'lucide-react';
 import { useGharWise } from '../../context/GharWiseContext';
-import { getTodayISO } from '../../data/demoData';
 import {
   detectConflicts,
   eventOccursOnDate,
   getMemberAvailabilityStatus,
   toMinutes,
 } from '../../services/coordinatorEngine';
-import { MemberAvatar, WarmHomeBannerIllustration } from '../common/Illustrations';
+import { MemberAvatar } from '../common/Illustrations';
 import { StatusBadge } from '../common/StatusBadge';
 import { formatBillAmount } from '../../utils/formatBillAmount';
-import { formatDateForPreference, formatTimeForPreference } from '../../utils/userPreferences';
+import { formatDateForPreference, formatTimeForPreference, getPreferredNickname } from '../../utils/userPreferences';
 import { AICoordinatorCard } from './AICoordinatorCard';
 import { QuickEventModal, QuickGroceryModal, QuickTaskModal } from './QuickModals';
+import { DashboardTaraGreeting, getDashboardTaraTip } from './DashboardTaraGreeting';
+import { getTaraLocalDate, useTaraPreferences } from '../tara/TaraExperience';
+import { Tara } from '../tara';
+import './DashboardHero.css';
 
 export const DashboardPage: React.FC = () => {
   const {
-    authUser,
     currentUser,
     currentHousehold,
     accountPreferences,
     visibleEvents,
-    allHouseholdEvents,
-    allHouseholdSchedules,
     visiblePersonalSchedules,
     tasks,
-    suggestions,
     bills,
-    reviewQueue,
     members,
     groceries,
     gmailStatus,
@@ -57,17 +56,20 @@ export const DashboardPage: React.FC = () => {
     openMySchedule,
     can,
   } = useGharWise();
+  const { preferences: taraPreferences } = useTaraPreferences(currentUser.id, currentHousehold.id);
 
   const [eventModalOpen, setEventModalOpen] = useState(false);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
   const [groceryModalOpen, setGroceryModalOpen] = useState(false);
 
-  const today = getTodayISO();
-  const formatTime12h = (value: string) => formatTimeForPreference(value, accountPreferences.timeFormat);
   const now = new Date();
-  const hour = now.getHours();
-  const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
-  const currentHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  const userTimeZone = currentHousehold.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const today = getTaraLocalDate(now, userTimeZone);
+  const formatTime12h = (value: string) => formatTimeForPreference(value, accountPreferences.timeFormat);
+  const taraNickname = getPreferredNickname(currentUser);
+  // Resolved personal nickname above for Tara greeting
+  const clockParts = new Intl.DateTimeFormat('en-GB', { timeZone: userTimeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(now);
+  const currentHHMM = `${clockParts.find((part) => part.type === 'hour')?.value || '00'}:${clockParts.find((part) => part.type === 'minute')?.value || '00'}`;
   const formattedDate = formatDateForPreference(today, accountPreferences.dateFormat);
 
   const todayEvents = visibleEvents
@@ -78,16 +80,28 @@ export const DashboardPage: React.FC = () => {
     .filter((e) => e.date > today)
     .sort((a, b) => a.date.localeCompare(b.date))
     .slice(0, 4);
+  const weekEndDate = new Date(`${today}T12:00:00`);
+  weekEndDate.setDate(weekEndDate.getDate() + 7);
+  const weekEnd = getTaraLocalDate(weekEndDate, userTimeZone);
+  const eventsThisWeek = upcomingEvents.filter((event) => event.date <= weekEnd);
+  const personalPendingTasks = tasks.filter((task) => task.status === 'Pending' && task.assignedToId === currentUser.id);
+  const unassignedPendingTaskCount = tasks.filter((task) => task.status === 'Pending' && !task.assignedToId).length;
+  const noVisibleEveningEvents = todayEvents.every((event) => event.endTime <= '17:00');
 
-  const pendingSuggestions = useMemo(
-    () => suggestions.filter((s) => s.status === 'pending'),
-    [suggestions]
-  );
-  const pendingReviewCount = useMemo(
-    () => reviewQueue.filter((r) => r.status === 'pending').length,
-    [reviewQueue]
-  );
-  const pendingDecisionsCount = pendingSuggestions.length + pendingReviewCount;
+  const taraConflictCount = useMemo(() => {
+    const pairs = new Set<string>();
+    visibleEvents.filter((event) => event.memberId === currentUser.id && event.date >= today).forEach((event) => {
+      detectConflicts(visibleEvents, currentUser.id, event.date, event.startTime, event.endTime, 15, event.id, visiblePersonalSchedules).forEach((conflict) => pairs.add([event.id, conflict.eventId || conflict.reason].sort().join(':')));
+    });
+    return pairs.size;
+  }, [visibleEvents, visiblePersonalSchedules, currentUser.id, today]);
+  const taraTip = getDashboardTaraTip({
+    conflictCount: taraConflictCount,
+    unassignedTaskCount: unassignedPendingTaskCount,
+    upcomingEventTitle: eventsThisWeek[0]?.title,
+    upcomingEventDate: eventsThisWeek[0] ? formatDateForPreference(eventsThisWeek[0].date, accountPreferences.dateFormat) : undefined,
+    noVisibleEveningEvents,
+  });
 
   const scheduleConflicts = useMemo(() => {
     const seen = new Set<string>();
@@ -98,17 +112,17 @@ export const DashboardPage: React.FC = () => {
       date: string;
       reason: string;
     }> = [];
-    for (const ev of allHouseholdEvents) {
+    for (const ev of visibleEvents) {
       if (ev.date < today) continue;
       const found = detectConflicts(
-        allHouseholdEvents,
+        visibleEvents,
         ev.memberId,
         ev.date,
         ev.startTime,
         ev.endTime,
         15,
         ev.id,
-        allHouseholdSchedules
+        visiblePersonalSchedules
       );
       for (const c of found) {
         const pairKey = [ev.id, c.eventId].sort().join(':');
@@ -125,7 +139,7 @@ export const DashboardPage: React.FC = () => {
       }
     }
     return list;
-  }, [allHouseholdEvents, allHouseholdSchedules, members, today]);
+  }, [visibleEvents, visiblePersonalSchedules, members, today]);
 
   const pendingTasks = useMemo(
     () => tasks.filter((t) => t.status === 'Pending'),
@@ -145,11 +159,6 @@ export const DashboardPage: React.FC = () => {
       .slice(0, 5);
   }, [tasks, today]);
 
-  const highOrOverdueTasksCount = useMemo(
-    () => pendingTasks.filter((t) => t.priority === 'High' || t.dueDate <= today).length,
-    [pendingTasks, today]
-  );
-
   const suggestedAssignments = useMemo(
     () => pendingTasks.filter((t) => !t.accepted),
     [pendingTasks]
@@ -161,11 +170,6 @@ export const DashboardPage: React.FC = () => {
         .filter((b) => b.status !== 'Paid')
         .sort((a, b) => a.dueDate.localeCompare(b.dueDate)),
     [bills]
-  );
-
-  const upcomingBillsTotal = useMemo(
-    () => upcomingBills.reduce((sum, b) => sum + Number(b.amount || 0), 0),
-    [upcomingBills]
   );
 
   const pendingGroceries = groceries.filter((g) => !g.purchased);
@@ -187,97 +191,64 @@ export const DashboardPage: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* Greeting Header */}
-      <div className="flex items-center justify-between gap-4 rounded-3xl bg-[#FAF7EF] pt-1">
-        <div>
-          <p className="text-xs font-semibold uppercase tracking-wider text-[#236B45]">
-            {currentHousehold.name} • {formattedDate}
-          </p>
-          <h1 className="text-2xl sm:text-3xl font-extrabold text-[#1E2B24] tracking-tight mt-1">
-            {greeting}, {authUser?.name || currentUser?.name}!
-          </h1>
-          <p className="text-sm text-[#5D6C63] mt-0.5">
-            Here&apos;s what&apos;s happening at home today.
-          </p>
-        </div>
-        <WarmHomeBannerIllustration />
-      </div>
-
-      {/* Coordination Signals Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <button
-          type="button"
-          onClick={() => setActiveNav('assistant')}
-          className="text-left rounded-2xl bg-[#E7F2EA] border border-[#C6DFCD] p-3.5 hover:border-[#236B45] transition-colors"
+      <section
+        className="dashboard-tara-hero"
+        data-tara-hero="true"
+        aria-labelledby="dashboard-tara-title"
+      >
+        <DashboardTaraGreeting
+          greetingTitle={`Welcome back, ${taraNickname}!`}
+          message="I've been keeping an eye on your home today. Here's a quick look at what needs your attention."
+          metaLabel={`${currentHousehold.name} · ${formattedDate}`}
+          heroKey={`${currentHousehold.id}:${currentUser.id}`}
+          animationsEnabled={taraPreferences.animationsEnabled}
+          onOpenCoordinator={() => setActiveNav('assistant')}
         >
-          <span className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-[#236B45]">
-            <span>Coordinator Decisions</span>
-            <Sparkles className="h-3.5 w-3.5" />
-          </span>
-          <p className="text-xl font-extrabold text-[#143B26] mt-1">{pendingDecisionsCount}</p>
-          <p className="text-[11px] text-[#3C5C49] truncate">
-            {pendingSuggestions.length} suggestion(s) • {pendingReviewCount} inbox review
-          </p>
-        </button>
+          <div className="dashboard-tara-summary" aria-label="Household summary">
+            <button type="button" onClick={() => setActiveNav('tasks')} className="dashboard-tara-stat">
+              <CheckSquare aria-hidden="true" />
+              <span><strong>{personalPendingTasks.length}</strong> task{personalPendingTasks.length === 1 ? '' : 's'} for you</span>
+            </button>
+            <button type="button" onClick={() => setActiveNav('calendar')} className="dashboard-tara-stat">
+              <CalendarDays aria-hidden="true" />
+              <span><strong>{eventsThisWeek.length}</strong> upcoming event{eventsThisWeek.length === 1 ? '' : 's'}</span>
+            </button>
+            <button type="button" onClick={() => setActiveNav('groceries')} className="dashboard-tara-stat">
+              <ShoppingBasket aria-hidden="true" />
+              <span><strong>{pendingGroceries.length}</strong> grocery item{pendingGroceries.length === 1 ? '' : 's'} pending</span>
+            </button>
+            {taraConflictCount > 0 && (
+              <button type="button" onClick={() => setActiveNav('calendar')} className="dashboard-tara-stat dashboard-tara-stat-alert">
+                <AlertTriangle aria-hidden="true" />
+                <span><strong>{taraConflictCount}</strong> scheduling conflict{taraConflictCount === 1 ? '' : 's'}</span>
+              </button>
+            )}
+          </div>
 
-        <button
-          type="button"
-          onClick={() => setActiveNav('calendar')}
-          className={`text-left rounded-2xl border p-3.5 transition-colors ${
-            scheduleConflicts.length > 0
-              ? 'bg-[#FCEBE7] border-[#F4CBC3] hover:border-[#B2432F]'
-              : 'bg-white border-[#EAE3D2] hover:border-[#236B45]/40'
-          }`}
-        >
-          <span
-            className={`flex items-center justify-between text-[11px] font-bold uppercase tracking-wider ${
-              scheduleConflicts.length > 0 ? 'text-[#B2432F]' : 'text-[#5E6E64]'
-            }`}
-          >
-            <span>Schedule Conflicts</span>
-            <AlertTriangle className="h-3.5 w-3.5" />
-          </span>
-          <p className="text-xl font-extrabold text-[#1E2B24] mt-1">{scheduleConflicts.length}</p>
-          <p className="text-[11px] text-[#6A7970] truncate">
-            {scheduleConflicts.length > 0
-              ? scheduleConflicts[0].eventTitle
-              : 'No overlapping commitments'}
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveNav('tasks')}
-          className="text-left rounded-2xl bg-white border border-[#EAE3D2] p-3.5 hover:border-[#236B45]/40 transition-colors"
-        >
-          <span className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-[#236B45]">
-            <span>Priority Tasks</span>
-            <CheckSquare className="h-3.5 w-3.5" />
-          </span>
-          <p className="text-xl font-extrabold text-[#1E2B24] mt-1">{highOrOverdueTasksCount}</p>
-          <p className="text-[11px] text-[#6A7970] truncate">
-            {suggestedAssignments.length} awaiting acceptance • {pendingTasks.length} pending
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveNav('bills')}
-          className="text-left rounded-2xl bg-white border border-[#EAE3D2] p-3.5 hover:border-[#D6A128] transition-colors"
-        >
-          <span className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-[#8F6408]">
-            <span>Upcoming Bills</span>
-            <Receipt className="h-3.5 w-3.5" />
-          </span>
-          <p className="text-xl font-extrabold text-[#1E2B24] mt-1">
-            ₹{upcomingBillsTotal.toLocaleString('en-IN')}
-          </p>
-          <p className="text-[11px] text-[#6A7970] truncate">
-            {upcomingBills.length} unpaid deadline{upcomingBills.length === 1 ? '' : 's'}
-          </p>
-        </button>
-      </div>
-
+          <div className="dashboard-tara-quick-actions" aria-label="Quick actions">
+            <button
+              type="button"
+              className="dashboard-tara-primary-cta"
+              disabled={!can('use_ai_coordinator')}
+              onClick={() => setActiveNav('assistant')}
+            >
+              <Sparkles aria-hidden="true" />Ask Tara anything
+            </button>
+            <button type="button" disabled={!can('create_event')} onClick={() => setEventModalOpen(true)}>
+              <CalendarPlus aria-hidden="true" />Plan something
+            </button>
+            <button type="button" disabled={!can('create_task')} onClick={() => setTaskModalOpen(true)}>
+              <CheckSquare aria-hidden="true" />Assign a task
+            </button>
+            <button type="button" disabled={!can('manage_groceries')} onClick={() => setGroceryModalOpen(true)}>
+              <ShoppingBasket aria-hidden="true" />Update groceries
+            </button>
+            <button type="button" onClick={openMySchedule}>
+              <CalendarClock aria-hidden="true" />My Schedule
+            </button>
+          </div>
+        </DashboardTaraGreeting>
+      </section>
       {/* Main 12-Column Responsive Grid */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* Left/Center Primary Column */}
@@ -670,6 +641,31 @@ export const DashboardPage: React.FC = () => {
 
         {/* Right Secondary Column */}
         <div className="xl:col-span-4 space-y-6">
+          {/* Tara Tip Card (aligned beside AI Coordinator) */}
+          <section className="dashboard-tara-tip-card" aria-labelledby="dashboard-tara-tip-title">
+            <div className="dashboard-tara-tip-avatar">
+              <Tara
+                expression={taraConflictCount > 0 ? 'alert' : 'happy'}
+                animation="idle"
+                size="small"
+                animated={taraPreferences.animationsEnabled}
+              />
+            </div>
+            <div className="dashboard-tara-tip-body">
+              <div className="dashboard-tara-tip-head">
+                <Lightbulb aria-hidden="true" />
+                <h2 id="dashboard-tara-tip-title">Tara tip for today</h2>
+              </div>
+              <p>{taraTip}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveNav('assistant')}
+              aria-label="Ask Tara about today's tip"
+            >
+              <ArrowRight aria-hidden="true" />
+            </button>
+          </section>
           {/* Family Availability */}
           <section className="rounded-3xl bg-white border border-[#EAE3D2] shadow-card p-5">
             <div className="flex items-center justify-between mb-4">

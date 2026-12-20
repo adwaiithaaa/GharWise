@@ -27,6 +27,7 @@ import { StatusBadge } from '../common/StatusBadge';
 import { QuickEventModal } from '../dashboard/QuickModals';
 import { MyScheduleSection } from './MyScheduleSection';
 import { formatDateForPreference, formatTimeForPreference } from '../../utils/userPreferences';
+import { TaraCompanion } from '../tara/TaraExperience';
 
 export const CalendarPage: React.FC = () => {
   const {
@@ -46,6 +47,7 @@ export const CalendarPage: React.FC = () => {
   const [filterMemberId, setFilterMemberId] = useState<string>('all');
   const [createOpen, setCreateOpen] = useState(false);
   const formatTime12h = (value: string) => formatTimeForPreference(value, accountPreferences.timeFormat);
+  const nextEvent = visibleEvents.filter((event) => event.date >= getTodayISO()).sort((a, b) => `${a.date}${a.startTime}`.localeCompare(`${b.date}${b.startTime}`))[0];
 
   const filteredEvents = useMemo(() => {
     return visibleEvents.filter(
@@ -188,6 +190,13 @@ export const CalendarPage: React.FC = () => {
             Member-colour coded schedules with conflict detection, recurring activities &amp; privacy controls.
           </p>
         </div>
+
+        <TaraCompanion
+          expression="curious"
+          message={nextEvent ? `Coming up: ${nextEvent.title} on ${formatDateForPreference(nextEvent.date, accountPreferences.dateFormat)}.` : 'There are no upcoming visible events on your calendar.'}
+          prompt={nextEvent ? `Help me plan around ${nextEvent.title}` : 'Help me plan a family event'}
+          actionLabel="Plan with Tara"
+        />
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex rounded-xl bg-[#F3EDE0] p-1">

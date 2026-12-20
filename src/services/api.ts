@@ -18,6 +18,10 @@ import {
   HouseholdTask,
   PersonalScheduleEntry,
   ReviewQueueItem,
+  TaraConversation,
+  TaraConversationTurn,
+  TaraMemory,
+  TaraActionResult,
 } from '../types';
 
 export type ApiErrorCode =
@@ -173,6 +177,32 @@ export async function apiRequest<T>(
   return parsed as T;
 }
 
+async function taraRequest<T>(path: string, options: RequestOptions = {}, demoUserId?: string): Promise<T> {
+  const config = getApiConfig();
+  if (config.useApi) return apiRequest<T>(path, options);
+  if (!config.apiBaseUrl) throw new ApiError(0, 'The local API is not configured.', 'NETWORK');
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (options.householdId) headers['X-Household-Id'] = options.householdId;
+  if (demoUserId) headers['X-Demo-User-Id'] = demoUserId;
+  let response: Response;
+  try {
+    response = await fetch(`${config.apiBaseUrl}${path}`, {
+      method: options.method || 'GET',
+      headers,
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    });
+  } catch {
+    throw new ApiError(0, 'Network error while contacting the GharWise API.', 'NETWORK');
+  }
+  let parsed: Record<string, unknown> = {};
+  try { parsed = await response.json() as Record<string, unknown>; } catch { /* keep empty error response */ }
+  if (!response.ok) {
+    const message = typeof parsed.detail === 'string' ? parsed.detail : typeof parsed.error === 'string' ? parsed.error : `Request failed with status ${response.status}.`;
+    throw new ApiError(response.status, message, classifyStatus(response.status));
+  }
+  return parsed as T;
+}
+
 // --- Typed API Responses & Methods matching backend/lambda_handler.py ---
 
 export interface HealthResponse {
@@ -303,13 +333,60 @@ export function fetchWorkspace(householdId?: string | null): Promise<WorkspaceRe
 export function coordinateApi(
   instruction: string,
   referenceDate: string,
-  householdId?: string | null
+  householdId?: string | null,
+  conversationId?: string,
+  idempotencyKey?: string,
 ): Promise<CoordinatorActionResponse> {
   return apiRequest<CoordinatorActionResponse>('/api/ai/coordinate', {
     method: 'POST',
-    body: { instruction, referenceDate },
+    body: { instruction, referenceDate, conversationId, idempotencyKey },
     householdId,
   });
+}
+
+export function listTaraMemoriesApi(householdId?: string | null, demoUserId?: string): Promise<{ personal: TaraMemory[]; household: TaraMemory[]; canManageHousehold: boolean }> {
+  return taraRequest('/api/tara/memories', { householdId }, demoUserId);
+}
+
+export function createTaraMemoryApi(payload: { scope: TaraMemory['scope']; content: string; category?: string }, householdId?: string | null, demoUserId?: string): Promise<{ memory: TaraMemory }> {
+  return taraRequest('/api/tara/memories', { method: 'POST', body: payload, householdId }, demoUserId);
+}
+
+export function updateTaraMemoryApi(memoryId: string, payload: { scope: TaraMemory['scope']; content: string; category?: string }, householdId?: string | null, demoUserId?: string): Promise<{ memory: TaraMemory }> {
+  return taraRequest(`/api/tara/memories/${encodeURIComponent(memoryId)}`, { method: 'PATCH', body: payload, householdId }, demoUserId);
+}
+
+export function deleteTaraMemoryApi(memoryId: string, householdId?: string | null, demoUserId?: string): Promise<{ deleted: boolean; id: string }> {
+  return taraRequest(`/api/tara/memories/${encodeURIComponent(memoryId)}`, { method: 'DELETE', householdId }, demoUserId);
+}
+
+export function listTaraConversationsApi(householdId?: string | null, demoUserId?: string): Promise<{ conversations: TaraConversation[]; total: number; nextOffset: number | null }> {
+  return taraRequest('/api/tara/conversations?limit=50', { householdId }, demoUserId);
+}
+
+export function listTaraConversationTurnsApi(conversationId: string, householdId?: string | null, demoUserId?: string): Promise<{ turns: TaraConversationTurn[]; total: number; nextOffset: number | null }> {
+  return taraRequest(`/api/tara/conversations/${encodeURIComponent(conversationId)}/turns?limit=100`, { householdId }, demoUserId);
+}
+
+export function deleteTaraConversationApi(conversationId: string, householdId?: string | null, demoUserId?: string): Promise<{ deleted: boolean; id: string }> {
+  return taraRequest(`/api/tara/conversations/${encodeURIComponent(conversationId)}`, { method: 'DELETE', householdId }, demoUserId);
+}
+
+export function clearTaraConversationsApi(householdId?: string | null, demoUserId?: string): Promise<{ deleted: number }> {
+  return taraRequest('/api/tara/conversations', { method: 'DELETE', householdId }, demoUserId);
+}
+
+export function confirmTaraActionApi(
+  action: NonNullable<CoordinatorActionResponse['proposedAction']>,
+  idempotencyKey: string,
+  householdId?: string | null,
+  demoUserId?: string,
+): Promise<TaraActionResult> {
+  return taraRequest('/api/tara/actions/confirm', {
+    method: 'POST',
+    body: { action, decision: 'confirm', idempotencyKey },
+    householdId,
+  }, demoUserId);
 }
 
 export function scanSuggestionsApi(

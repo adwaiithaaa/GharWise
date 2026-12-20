@@ -13,6 +13,7 @@ import { MemberAvatar } from '../common/Illustrations';
 import { StatusBadge } from '../common/StatusBadge';
 import { QuickTaskModal } from '../dashboard/QuickModals';
 import { TaskDeleteConfirmation } from './TaskDeleteConfirmation';
+import { TaraCompanion } from '../tara/TaraExperience';
 
 export const TasksPage: React.FC = () => {
   const {
@@ -35,6 +36,8 @@ export const TasksPage: React.FC = () => {
 
   const today = getTodayISO();
   const taskToDelete = tasks.find((task) => task.id === taskToDeleteId);
+  const unassignedCount = tasks.filter((task) => task.status === 'Pending' && !task.assignedToId).length;
+  const overdueCount = tasks.filter((task) => task.status === 'Pending' && task.dueDate < today).length;
 
   const counts = useMemo(() => {
     const pending = tasks.filter((t) => t.status === 'Pending');
@@ -62,6 +65,13 @@ export const TasksPage: React.FC = () => {
             Track pending, overdue, and completed responsibilities with explicit member acceptance.
           </p>
         </div>
+
+        <TaraCompanion
+          expression={overdueCount > 0 ? 'sassy' : unassignedCount > 0 ? 'curious' : 'happy'}
+          message={overdueCount > 0 ? `${overdueCount} task${overdueCount === 1 ? ' has' : 's have'} passed its due date.` : unassignedCount > 0 ? `${unassignedCount} pending task${unassignedCount === 1 ? ' is' : 's are'} waiting for an owner.` : tasks.length === 0 ? 'No tasks yet. Add one whenever your household needs it.' : 'Your task list has no overdue or unassigned pending tasks.'}
+          prompt={unassignedCount > 0 ? 'Help assign the unassigned household tasks' : 'Help me plan household responsibilities'}
+          actionLabel="Plan tasks"
+        />
 
         <div className="flex items-center gap-2.5">
           <button

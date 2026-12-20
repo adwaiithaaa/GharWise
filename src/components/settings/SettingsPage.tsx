@@ -16,13 +16,17 @@ import {
   UserRound,
   CalendarDays,
   Save,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { useGharWise } from '../../context/GharWiseContext';
-import { AccountPreferences, ConnectionState } from '../../types';
+import { AccountPreferences, ConnectionState, TaraMemory } from '../../types';
 import { StatusBadge } from '../common/StatusBadge';
 import { MemberAvatar } from '../common/Illustrations';
 import { DeleteAccountConfirmation } from './DeleteAccountConfirmation';
+import { useTaraPreferences } from '../tara/TaraExperience';
+import { getPreferredNickname, normalizePreferredNickname } from '../../utils/userPreferences';
+import { clearTaraConversationsApi, createTaraMemoryApi, deleteTaraMemoryApi, listTaraMemoriesApi, updateTaraMemoryApi } from '../../services/api';
 
 function badgeToneForState(state: ConnectionState): 'green' | 'amber' | 'neutral' {
   if (state === 'connected') return 'green';
@@ -64,9 +68,19 @@ export const SettingsPage: React.FC = () => {
   const [linkMemberId, setLinkMemberId] = useState(currentUser?.id || '');
   const [linkPhone, setLinkPhone] = useState(currentUser?.phone || '');
   const [profileName, setProfileName] = useState(currentUser?.displayName || '');
+  const [nicknameDraft, setNicknameDraft] = useState(currentUser?.preferences?.preferredNickname || '');
   const [editingProfile, setEditingProfile] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingPreferences, setSavingPreferences] = useState(false);
+  const [taraMemories, setTaraMemories] = useState<{ personal: TaraMemory[]; household: TaraMemory[]; canManageHousehold: boolean }>({ personal: [], household: [], canManageHousehold: false });
+  const [memoryDraft, setMemoryDraft] = useState('');
+  const [memoryScopeDraft, setMemoryScopeDraft] = useState<TaraMemory['scope']>('personal');
+  const [editingMemory, setEditingMemory] = useState<TaraMemory | null>(null);
+  const [memoryBusy, setMemoryBusy] = useState(false);
+  const [memoryMessage, setMemoryMessage] = useState('');
+  const [memoryError, setMemoryError] = useState('');
+  const [clearingHistory, setClearingHistory] = useState(false);
+  const [memoryEnabledDraft, setMemoryEnabledDraft] = useState(currentUser.preferences?.taraMemoryEnabled !== false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -75,9 +89,20 @@ export const SettingsPage: React.FC = () => {
     timeFormat: '12h',
     notifications: { taskAssignments: true, calendarUpdates: true, reminders: true },
   });
+  const { preferences: taraPreferences, savePreferences: saveTaraPreferences } = useTaraPreferences(currentUser.id, currentHousehold.id);
+  const [taraDraft, setTaraDraft] = useState(taraPreferences);
+  React.useEffect(() => setTaraDraft(taraPreferences), [taraPreferences]);
+  React.useEffect(() => setMemoryEnabledDraft(currentUser.preferences?.taraMemoryEnabled !== false), [currentUser.id, currentUser.preferences?.taraMemoryEnabled]);
+  React.useEffect(() => {
+    if (backendMode === 'local-demo') { setTaraMemories({ personal: [], household: [], canManageHousehold: false }); return; }
+    let active = true;
+    void listTaraMemoriesApi(currentHousehold.id, currentUser.id).then((result) => { if (active) setTaraMemories(result); }).catch((error) => { if (active) setMemoryError(error instanceof Error ? error.message : 'Tara memory is unavailable.'); });
+    return () => { active = false; };
+  }, [backendMode, currentHousehold.id, currentUser.id]);
 
   React.useEffect(() => {
     setProfileName(currentUser?.displayName || '');
+    setNicknameDraft(currentUser?.preferences?.preferredNickname || '');
     setPreferences(currentUser?.preferences || {
       dateFormat: 'DD/MM/YYYY',
       timeFormat: '12h',
@@ -96,11 +121,13 @@ export const SettingsPage: React.FC = () => {
 
   const startEditingProfile = () => {
     setProfileName(currentUser?.displayName || currentUser?.name || '');
+    setNicknameDraft(currentUser?.preferences?.preferredNickname || '');
     setEditingProfile(true);
   };
 
   const cancelEditingProfile = () => {
     setProfileName(currentUser?.displayName || currentUser?.name || '');
+    setNicknameDraft(currentUser?.preferences?.preferredNickname || '');
     setEditingProfile(false);
   };
 
@@ -108,7 +135,22 @@ export const SettingsPage: React.FC = () => {
     e.preventDefault();
     setSavingProfile(true);
     try {
-      const ok = await updateProfile(profileName);
+      const currentDisplayName = (currentUser?.displayName || currentUser?.name || '').trim();
+      const nextDisplayName = profileName.trim();
+      const currentNickname = normalizePreferredNickname(currentUser?.preferences?.preferredNickname);
+      const nextNickname = normalizePreferredNickname(nicknameDraft);
+
+      let ok = true;
+      if (nextDisplayName && nextDisplayName !== currentDisplayName) {
+        ok = await updateProfile(nextDisplayName);
+      }
+      if (ok && nextNickname !== currentNickname) {
+        ok = await updateAccountPreferences({
+          ...preferences,
+          preferredNickname: nextNickname,
+          taraIntroDone: true,
+        });
+      }
       if (ok) {
         setEditingProfile(false);
       }
@@ -117,9 +159,66 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
+  const saveTaraSettings = async () => {
+    saveTaraPreferences(taraDraft);
+    const currentNickname = normalizePreferredNickname(currentUser?.preferences?.preferredNickname);
+    const nextNickname = normalizePreferredNickname(nicknameDraft);
+    setSavingPreferences(true);
+    try {
+      await updateAccountPreferences({
+        ...preferences,
+        preferredNickname: nextNickname,
+        taraIntroDone: true,
+        taraMemoryEnabled: memoryEnabledDraft,
+      });
+    } finally { setSavingPreferences(false); }
+  };
+
+  const saveMemory = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!memoryDraft.trim() || memoryBusy) return;
+    setMemoryBusy(true); setMemoryError(''); setMemoryMessage('');
+    try {
+      if (editingMemory) await updateTaraMemoryApi(editingMemory.id, { scope: editingMemory.scope, content: memoryDraft.trim() }, currentHousehold.id, currentUser.id);
+      else await createTaraMemoryApi({ scope: memoryScopeDraft, content: memoryDraft.trim() }, currentHousehold.id, currentUser.id);
+      const result = await listTaraMemoriesApi(currentHousehold.id, currentUser.id);
+      setTaraMemories(result); setMemoryDraft(''); setEditingMemory(null); setMemoryMessage('Tara memory saved.');
+    } catch (error) { setMemoryError(error instanceof Error ? error.message : 'Could not save this memory.'); }
+    finally { setMemoryBusy(false); }
+  };
+
+  const removeMemory = async (memory: TaraMemory) => {
+    if (memory.scope === 'household' && !taraMemories.canManageHousehold) return;
+    if (!window.confirm(`Delete this remembered ${memory.scope === 'household' ? 'household' : 'personal'} item?`)) return;
+    setMemoryBusy(true); setMemoryError(''); setMemoryMessage('');
+    try {
+      await deleteTaraMemoryApi(memory.id, currentHousehold.id, currentUser.id);
+      const result = await listTaraMemoriesApi(currentHousehold.id, currentUser.id);
+      setTaraMemories(result); setMemoryMessage('Memory deleted.');
+    } catch (error) { setMemoryError(error instanceof Error ? error.message : 'Could not delete this memory.'); }
+    finally { setMemoryBusy(false); }
+  };
+
+  const clearConversationHistory = async () => {
+    if (!window.confirm('Clear Tara conversation history for this household?')) return;
+    setClearingHistory(true); setMemoryError(''); setMemoryMessage('');
+    try {
+      await clearTaraConversationsApi(currentHousehold.id, currentUser.id);
+      setMemoryMessage('Tara conversation history cleared.');
+    } catch (error) { setMemoryError(error instanceof Error ? error.message : 'Could not clear conversation history.'); }
+    finally { setClearingHistory(false); }
+  };
+
   const savePreferences = async () => {
     setSavingPreferences(true);
-    try { await updateAccountPreferences(preferences); } finally { setSavingPreferences(false); }
+    try {
+      await updateAccountPreferences({
+        ...preferences,
+        preferredNickname: normalizePreferredNickname(nicknameDraft),
+      });
+    } finally {
+      setSavingPreferences(false);
+    }
   };
 
   const openDeleteDialog = () => {
@@ -214,16 +313,31 @@ export const SettingsPage: React.FC = () => {
         </div>
         {editingProfile && (
           <form onSubmit={saveProfile} className="rounded-2xl border border-[#EAE3D2] bg-[#FAF7EF]/70 p-4 space-y-3">
-            <label className="block text-xs font-bold text-[#53645A]">
-              Display name
-              <input
-                value={profileName}
-                maxLength={80}
-                autoFocus
-                onChange={(e) => setProfileName(e.target.value)}
-                className="mt-1 block w-full rounded-xl border border-[#DDD5C2] bg-white px-3 py-2 text-sm font-medium text-[#1E2B24] focus:border-[#236B45] focus:outline-none"
-              />
-            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="block text-xs font-bold text-[#53645A]">
+                Display name
+                <input
+                  value={profileName}
+                  maxLength={80}
+                  autoFocus
+                  onChange={(e) => setProfileName(e.target.value)}
+                  className="mt-1 block w-full rounded-xl border border-[#DDD5C2] bg-white px-3 py-2 text-sm font-medium text-[#1E2B24] focus:border-[#236B45] focus:outline-none"
+                />
+              </label>
+              <label className="block text-xs font-bold text-[#53645A]">
+                Preferred nickname (for Tara)
+                <input
+                  value={nicknameDraft}
+                  maxLength={40}
+                  placeholder={`Fallback: ${getPreferredNickname({ ...currentUser, preferences: { ...preferences, preferredNickname: '' } })}`}
+                  onChange={(e) => setNicknameDraft(e.target.value)}
+                  className="mt-1 block w-full rounded-xl border border-[#DDD5C2] bg-white px-3 py-2 text-sm font-medium text-[#1E2B24] focus:border-[#236B45] focus:outline-none"
+                />
+              </label>
+            </div>
+            <p className="text-[11px] text-[#6A7970]">
+              Tara greets you using your preferred nickname without changing your account name, email, or Cognito identity.
+            </p>
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="submit"
@@ -244,7 +358,8 @@ export const SettingsPage: React.FC = () => {
             </div>
           </form>
         )}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div className="rounded-xl bg-[#FAF7EF] p-3"><span className="block text-[#6A7970]">Tara nickname</span><strong className="text-[#1E2B24]">{normalizePreferredNickname(currentUser?.preferences?.preferredNickname) || `${getPreferredNickname(currentUser)} (default)`}</strong></div>
           <div className="rounded-xl bg-[#FAF7EF] p-3"><span className="block text-[#6A7970]">Household</span><strong className="text-[#1E2B24]">{currentHousehold.name}</strong></div>
           <div className="rounded-xl bg-[#FAF7EF] p-3"><span className="block text-[#6A7970]">Household role</span><strong className="text-[#1E2B24]">{currentUser.role}</strong></div>
           <div className="rounded-xl bg-[#FAF7EF] p-3"><span className="block text-[#6A7970]">Identity source</span><strong className="text-[#1E2B24]">{isApiMode ? 'Amazon Cognito' : 'Local demo profile'}</strong></div>
@@ -258,6 +373,42 @@ export const SettingsPage: React.FC = () => {
           <label className="text-xs font-bold text-[#53645A]">Date format<select value={preferences.dateFormat} onChange={(e) => setPreferences((p) => ({ ...p, dateFormat: e.target.value as AccountPreferences['dateFormat'] }))} className="mt-1 block w-full rounded-xl border border-[#DDD5C2] bg-white px-3 py-2 text-sm"><option>DD/MM/YYYY</option><option>MM/DD/YYYY</option><option>YYYY-MM-DD</option></select></label>
           <label className="text-xs font-bold text-[#53645A]">Time format<select value={preferences.timeFormat} onChange={(e) => setPreferences((p) => ({ ...p, timeFormat: e.target.value as AccountPreferences['timeFormat'] }))} className="mt-1 block w-full rounded-xl border border-[#DDD5C2] bg-white px-3 py-2 text-sm"><option value="12h">12-hour</option><option value="24h">24-hour</option></select></label>
         </div>
+        <div className="space-y-2">
+          <div className="flex items-center gap-2 text-sm font-bold text-[#1E2B24]"><Sparkles className="h-4 w-4 text-[#E59A48]" /> Tara companion</div>
+          <label className="block text-xs font-bold text-[#53645A]">
+            Preferred nickname (what Tara calls you)
+            <input
+              type="text"
+              aria-label="Preferred nickname for Tara"
+              maxLength={40}
+              value={nicknameDraft}
+              placeholder={`Leave blank to use ${getPreferredNickname({ ...currentUser, preferences: { ...preferences, preferredNickname: '' } })}`}
+              onChange={(event) => setNicknameDraft(event.target.value)}
+              className="mt-1 block w-full rounded-xl border border-[#DDD5C2] bg-white px-3 py-2 text-sm font-medium text-[#1E2B24]"
+            />
+          </label>
+          <label className="block text-xs font-bold text-[#53645A]">Personality<select aria-label="Tara personality" value={taraDraft.frequency} onChange={(event) => setTaraDraft((value) => ({ ...value, frequency: event.target.value as typeof value.frequency }))} className="mt-1 block w-full rounded-xl border border-[#DDD5C2] bg-white px-3 py-2 text-sm"><option value="quiet">Quiet companion — important updates only</option><option value="friendly">Friendly companion — occasional greetings and suggestions</option><option value="chatty">Chatty companion — more playful interactions</option></select></label>
+          <label className="flex items-center justify-between rounded-xl bg-[#FAF7EF] px-3 py-2.5 text-xs font-semibold text-[#4B5A51]">Tara animations<input aria-label="Enable Tara animations" type="checkbox" checked={taraDraft.animationsEnabled} onChange={(event) => setTaraDraft((value) => ({ ...value, animationsEnabled: event.target.checked }))} className="h-4 w-4 accent-[#236B45]" /></label>
+          <label className="flex items-center justify-between rounded-xl bg-[#FAF7EF] px-3 py-2.5 text-xs font-semibold text-[#4B5A51]">Optional contextual pop-ins<input aria-label="Enable Tara pop-ins" type="checkbox" checked={taraDraft.popInsEnabled} onChange={(event) => setTaraDraft((value) => ({ ...value, popInsEnabled: event.target.checked }))} className="h-4 w-4 accent-[#236B45]" /></label>
+          <label className="flex items-center justify-between rounded-xl bg-[#FAF7EF] px-3 py-2.5 text-xs font-semibold text-[#4B5A51]">Remember conversation context<input aria-label="Enable Tara conversational memory" type="checkbox" checked={memoryEnabledDraft} onChange={(event) => setMemoryEnabledDraft(event.target.checked)} className="h-4 w-4 accent-[#236B45]" /></label>
+          <button type="button" onClick={() => void saveTaraSettings()} disabled={savingPreferences} className="rounded-xl border border-[#DDD5C2] bg-white px-3 py-2 text-xs font-bold text-[#236B45] hover:bg-[#F2F7F3] disabled:opacity-50">Save Tara preferences</button>
+        </div>
+        {backendMode !== 'local-demo' && <section className="rounded-2xl border border-[#EAE3D2] bg-[#FDFCF9] p-4 space-y-3" aria-labelledby="tara-memory-title">
+          <div><h3 id="tara-memory-title" className="text-sm font-bold text-[#1E2B24]">What Tara remembers</h3><p className="mt-1 text-xs text-[#6A7970]">Personal memories are private to you. Shared household memories are visible to household members; only household admins can change them.</p></div>
+          <form onSubmit={(event) => void saveMemory(event)} className="grid grid-cols-1 sm:grid-cols-[10rem_minmax(0,1fr)_auto] gap-2">
+            <label className="sr-only" htmlFor="tara-memory-scope">Memory scope</label>
+            <select id="tara-memory-scope" value={editingMemory?.scope || memoryScopeDraft} disabled={Boolean(editingMemory) || !taraMemories.canManageHousehold} onChange={(event) => setMemoryScopeDraft(event.target.value as TaraMemory['scope'])} className="rounded-xl border border-[#DDD5C2] bg-white px-3 py-2 text-xs"><option value="personal">Personal memory</option>{taraMemories.canManageHousehold && <option value="household">Shared household</option>}</select>
+            <input aria-label="Memory for Tara" maxLength={260} value={memoryDraft} onChange={(event) => setMemoryDraft(event.target.value)} placeholder="For example: I prefer shopping on Saturdays" className="min-w-0 rounded-xl border border-[#DDD5C2] bg-white px-3 py-2 text-xs" />
+            <button type="submit" disabled={!memoryDraft.trim() || memoryBusy} className="rounded-xl bg-[#236B45] px-3 py-2 text-xs font-bold text-white disabled:opacity-50">{memoryBusy ? 'Saving…' : editingMemory ? 'Update memory' : 'Remember this'}</button>
+            {editingMemory && <button type="button" onClick={() => { setEditingMemory(null); setMemoryDraft(''); }} className="rounded-xl border border-[#DDD5C2] px-3 py-2 text-xs font-semibold text-[#53645A]">Cancel edit</button>}
+          </form>
+          {memoryError && <p role="alert" className="text-xs text-[#9E3B2C]">{memoryError}</p>}
+          {memoryMessage && <p role="status" className="text-xs text-[#236B45]">{memoryMessage}</p>}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            {([['Personal memories', taraMemories.personal], ['Shared household memories', taraMemories.household]] as const).map(([title, items]) => <div key={title} className="space-y-2"><h4 className="text-xs font-bold text-[#53645A]">{title}</h4>{items.length === 0 ? <p className="text-xs text-[#829087]">No saved memories.</p> : items.map((memory) => <article key={memory.id} className="flex items-start justify-between gap-2 rounded-xl bg-white border border-[#EEE8D9] p-3"><div className="min-w-0"><p className="text-xs text-[#2F3E35]">{memory.content}</p><p className="mt-1 text-[10px] text-[#829087]">{memory.category} · {memory.factStatus}{memory.createdByName ? ` · added by ${memory.createdByName}` : ''}</p></div><div className="flex shrink-0 gap-1"><button type="button" disabled={memory.scope === 'household' && !taraMemories.canManageHousehold} aria-label={`Edit memory: ${memory.content}`} onClick={() => { setEditingMemory(memory); setMemoryScopeDraft(memory.scope); setMemoryDraft(memory.content); }} className="rounded-lg border border-[#DDD5C2] px-2 py-1 text-[10px] font-bold text-[#236B45] disabled:opacity-40">Edit</button><button type="button" disabled={memory.scope === 'household' && !taraMemories.canManageHousehold || memoryBusy} aria-label={`Delete memory: ${memory.content}`} onClick={() => void removeMemory(memory)} className="rounded-lg border border-[#F4CBC3] px-2 py-1 text-[10px] font-bold text-[#9E3B2C] disabled:opacity-40">Delete</button></div></article>)}</div>)}
+          </div>
+          <button type="button" disabled={clearingHistory} onClick={() => void clearConversationHistory()} className="rounded-xl border border-[#DDD5C2] bg-white px-3 py-2 text-xs font-bold text-[#9E3B2C] disabled:opacity-50">{clearingHistory ? 'Clearing…' : 'Clear conversation history'}</button>
+        </section>}
         <div className="space-y-2">
           <div className="flex items-center gap-2 text-sm font-bold text-[#1E2B24]"><BellRing className="h-4 w-4 text-[#236B45]" /> In-app notification preferences</div>
           {([['taskAssignments', 'Task assignments'], ['calendarUpdates', 'Calendar updates'], ['reminders', 'Reminders']] as const).map(([key, label]) => <label key={key} className="flex items-center justify-between rounded-xl bg-[#FAF7EF] px-3 py-2.5 text-xs font-semibold text-[#4B5A51]">{label}<input type="checkbox" checked={preferences.notifications[key]} onChange={(e) => setPreferences((p) => ({ ...p, notifications: { ...p.notifications, [key]: e.target.checked } }))} className="h-4 w-4 accent-[#236B45]" /></label>)}

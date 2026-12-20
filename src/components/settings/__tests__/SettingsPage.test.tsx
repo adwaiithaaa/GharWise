@@ -31,6 +31,16 @@ describe('Profile & Settings page', () => {
     expect(html).not.toContain('Save Changes');
     expect(html).not.toContain('>Cancel<');
     expect(html).toContain('Account Preferences');
+    expect(html).toContain('Tara companion');
+    expect(html).toContain('Preferred nickname for Tara');
+    expect(html).toContain('Tara nickname');
+    expect(html).toContain('Tara personality');
+    expect(html).toContain('Enable Tara animations');
+    expect(html).toContain('Enable Tara pop-ins');
+    expect(html).toContain('Enable Tara conversational memory');
+    expect(html).toContain('What Tara remembers');
+    expect(html).toContain('Personal memories are private to you');
+    expect(html).toContain('Clear conversation history');
     expect(html).toContain('Connected Accounts');
     expect(html).toContain('Gmail (Google OAuth 2.0)');
     expect(html).toContain('FastAPI only');

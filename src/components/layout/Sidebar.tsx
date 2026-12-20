@@ -118,7 +118,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
           A more organised, happier home.
         </p>
         <p className="mt-0.5 text-[11px] text-[#617066] leading-relaxed">
-          AI suggestions always wait for family confirmation before updating schedules.
+          Plan, assign and coordinate together with Tara.
         </p>
       </div>
     </div>
