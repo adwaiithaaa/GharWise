@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
+from .account_deletion import AccountDeletionError, delete_account
 from .config import load_config
 from .coordinator import (
     build_household_availability_overview,
@@ -204,6 +205,17 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
         if method == "GET" and path == "/api/memberships":
             memberships = _REPO.get_user_memberships(user_id)
             return _response(200, {"memberships": memberships}, event)
+
+        # Account deletion is identity-scoped (verified JWT sub only) and spans
+        # every household membership, so it runs before household resolution.
+        if method == "DELETE" and path == "/api/account":
+            try:
+                result = delete_account(
+                    _REPO, _CONFIG, user_id, cognito_username=auth.get("email")
+                )
+            except AccountDeletionError as err:
+                return _response(err.status_code, {"error": err.message, **err.extra}, event)
+            return _response(200, result, event)
 
         if method == "POST" and path == "/api/households/invitations/preview":
             invite_code = str(body.get("inviteCode") or "").strip().upper()

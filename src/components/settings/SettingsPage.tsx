@@ -16,11 +16,13 @@ import {
   UserRound,
   CalendarDays,
   Save,
+  Trash2,
 } from 'lucide-react';
 import { useGharWise } from '../../context/GharWiseContext';
 import { AccountPreferences, ConnectionState } from '../../types';
 import { StatusBadge } from '../common/StatusBadge';
 import { MemberAvatar } from '../common/Illustrations';
+import { DeleteAccountConfirmation } from './DeleteAccountConfirmation';
 
 function badgeToneForState(state: ConnectionState): 'green' | 'amber' | 'neutral' {
   if (state === 'connected') return 'green';
@@ -56,6 +58,7 @@ export const SettingsPage: React.FC = () => {
     signOut,
     updateProfile,
     updateAccountPreferences,
+    deleteAccount,
   } = useGharWise();
 
   const [linkMemberId, setLinkMemberId] = useState(currentUser?.id || '');
@@ -64,6 +67,9 @@ export const SettingsPage: React.FC = () => {
   const [editingProfile, setEditingProfile] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingPreferences, setSavingPreferences] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [preferences, setPreferences] = useState<AccountPreferences>(currentUser.preferences || {
     dateFormat: 'DD/MM/YYYY',
     timeFormat: '12h',
@@ -114,6 +120,27 @@ export const SettingsPage: React.FC = () => {
   const savePreferences = async () => {
     setSavingPreferences(true);
     try { await updateAccountPreferences(preferences); } finally { setSavingPreferences(false); }
+  };
+
+  const openDeleteDialog = () => {
+    setDeleteError(null);
+    setDeleteOpen(true);
+  };
+
+  const handleDeleteAccount = async () => {
+    setDeletingAccount(true);
+    setDeleteError(null);
+    try {
+      const result = await deleteAccount();
+      if (!result.ok) {
+        setDeleteError(result.error || 'Account deletion failed. Please try again.');
+        setDeletingAccount(false);
+      }
+      // On success the context signs the user out; keep the dialog closed.
+    } catch {
+      setDeleteError('Account deletion failed. Please try again.');
+      setDeletingAccount(false);
+    }
   };
 
   return (
@@ -243,6 +270,26 @@ export const SettingsPage: React.FC = () => {
         <div className="flex items-center gap-2"><ShieldCheck className="h-5 w-5 text-[#236B45]" /><h2 className="text-lg font-bold text-[#1E2B24]">Security &amp; Account</h2></div>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs"><div className="rounded-xl bg-[#FAF7EF] p-3"><span className="block text-[#6A7970]">Authentication provider</span><strong className="text-[#1E2B24]">{isApiMode ? 'Amazon Cognito' : 'Demo mode'}</strong></div><div className="rounded-xl bg-[#FAF7EF] p-3"><span className="block text-[#6A7970]">Email verification</span><strong className="text-[#1E2B24]">{authUser ? (authUser.emailVerified ? 'Verified' : 'Not verified') : 'Demo profile'}</strong></div></div>
         <button onClick={() => void signOut()} className="rounded-xl border border-[#DDD5C2] bg-white px-4 py-2.5 text-xs font-bold text-[#B2432F] hover:bg-[#FCEBE7]">Sign out</button>
+
+        <div className="rounded-2xl border border-[#F4CBC3] bg-[#FDF3F0] p-4 space-y-3">
+          <div className="flex items-center gap-2">
+            <Trash2 className="h-4 w-4 text-[#B2432F]" />
+            <h3 className="text-sm font-bold text-[#8F2F1D]">Delete Account</h3>
+          </div>
+          <p className="text-xs text-[#6A4A40]">
+            Permanently delete your GharWise account, profile and personal data. Your household
+            memberships are removed and shared household records are preserved for other members.
+            This action cannot be undone.
+          </p>
+          <button
+            type="button"
+            onClick={openDeleteDialog}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#E3A79B] bg-white px-4 py-2.5 text-xs font-bold text-[#B2432F] hover:bg-[#FCEBE7]"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Delete my account
+          </button>
+        </div>
       </section>
 
       {/* Connected Accounts */}
@@ -483,6 +530,14 @@ export const SettingsPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      <DeleteAccountConfirmation
+        open={deleteOpen}
+        loading={deletingAccount}
+        error={deleteError}
+        onCancel={() => { if (!deletingAccount) setDeleteOpen(false); }}
+        onConfirm={() => { void handleDeleteAccount(); }}
+      />
     </div>
   );
 };

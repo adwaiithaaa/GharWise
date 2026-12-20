@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, RedirectResponse
 from pydantic import BaseModel
 
+from .account_deletion import AccountDeletionError, delete_account
 from .config import load_config
 from .coordinator import (
     build_household_availability_overview,
@@ -162,6 +163,42 @@ class WhatsAppNotifyRequest(BaseModel):
     title: str
     message: str
     templateName: Optional[str] = None
+
+
+def _jwt_sub_from_request(request: Request) -> Optional[str]:
+    """Extract the Cognito `sub` from the Bearer JWT payload (local-dev
+    convenience; signature verification is enforced by API Gateway in AWS
+    mode). Returns None when absent or malformed."""
+    auth = request.headers.get("authorization", "")
+    if not auth.lower().startswith("bearer "):
+        return None
+    token = auth.split(" ", 1)[1].strip()
+    try:
+        import base64
+        import json as _json
+
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        claims = _json.loads(base64.urlsafe_b64decode(payload.encode()))
+        sub = claims.get("sub")
+        return str(sub) if sub else None
+    except Exception:
+        return None
+
+
+@app.delete("/api/account")
+def delete_own_account(
+    request: Request,
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    """Self-service account deletion. Identity comes from the verified JWT
+    sub (or the demo header in local mode); the request never accepts a
+    target user id."""
+    identity = _jwt_sub_from_request(request) or x_demo_user_id
+    try:
+        return delete_account(_REPO, _CONFIG, identity)
+    except AccountDeletionError as err:
+        raise HTTPException(status_code=err.status_code, detail=err.message)
 
 
 @app.get("/api/workspace")

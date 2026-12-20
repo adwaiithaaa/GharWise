@@ -273,6 +273,18 @@ export function updateProfileApi(
   return apiRequest('/api/profile', { method: 'PATCH', body: { displayName }, householdId });
 }
 
+export interface DeleteAccountResponse {
+  deleted: boolean;
+  membershipsAnonymised: number;
+  personalSchedulesDeleted: number;
+  cognitoUser: 'deleted' | 'already_deleted' | 'skipped';
+  households: string[];
+}
+
+export function deleteAccountApi(): Promise<DeleteAccountResponse> {
+  return apiRequest<DeleteAccountResponse>('/api/account', { method: 'DELETE' });
+}
+
 export function updatePreferencesApi(
   preferences: AccountPreferences,
   householdId?: string | null

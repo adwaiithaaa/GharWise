@@ -51,6 +51,7 @@ import {
   deleteEventApi,
   deleteTaskApi,
   deleteBillApi,
+  deleteAccountApi,
   deleteGroceryApi,
   deleteScheduleApi,
   fetchAvailabilityOverviewApi,
@@ -187,6 +188,7 @@ interface GharWiseContextValue {
   updateMemberVisibility: (memberId: string, visibility: ScheduleVisibility) => Promise<boolean>;
   updateProfile: (displayName: string) => Promise<boolean>;
   updateAccountPreferences: (preferences: AccountPreferences) => Promise<boolean>;
+  deleteAccount: () => Promise<{ ok: boolean; error?: string }>;
 
   // AI Coordinator & Suggestions
   respondToSuggestion: (
@@ -1122,6 +1124,18 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }));
     pushToast('Preferences saved');
     return true;
+  };
+
+  const deleteAccount = async (): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      await deleteAccountApi();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Account deletion failed. Please try again.';
+      return { ok: false, error: msg };
+    }
+    pushToast('Your account has been deleted.');
+    await signOut();
+    return { ok: true };
   };
 
   const respondToSuggestion = async (
@@ -2879,6 +2893,7 @@ export const GharWiseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         updateMemberVisibility,
         updateProfile,
         updateAccountPreferences,
+        deleteAccount,
         respondToSuggestion,
         scanCoordinatorSuggestions,
         askCoordinator,
