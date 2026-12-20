@@ -109,6 +109,8 @@ export interface Household {
   id: string;
   name: string;
   inviteCode: string;
+  inviteCodeExpiresAt?: string;
+  inviteCodeStatus?: 'active' | 'revoked';
   timezone: string;
   currency: string;
   createdAt: string;
@@ -127,6 +129,17 @@ export interface HouseholdMember {
   statusNote: string;
   phone?: string;
   whatsappVerified?: boolean;
+  preferences?: AccountPreferences;
+}
+
+export interface AccountPreferences {
+  dateFormat: 'DD/MM/YYYY' | 'MM/DD/YYYY' | 'YYYY-MM-DD';
+  timeFormat: '12h' | '24h';
+  notifications: {
+    taskAssignments: boolean;
+    calendarUpdates: boolean;
+    reminders: boolean;
+  };
 }
 
 export type EventCategory =
@@ -176,8 +189,14 @@ export interface AISuggestion {
   title: string;
   summary: string;
   recommendedMemberId: string;
+  recommendedMemberName?: string;
   beneficiaryMemberId?: string;
   relatedEventId?: string;
+  relatedTaskId?: string;
+  kind?: string;
+  dedupeKey?: string;
+  priority?: 'High' | 'Medium' | 'Low';
+  proposedAction?: CoordinatorActionResponse['proposedAction'];
   date: string;
   startTime: string;
   endTime: string;
@@ -364,8 +383,24 @@ export interface ConflictInfo {
   reason: string;
 }
 
+export interface CoordinatorRecommendation {
+  memberId: string;
+  memberName: string;
+  role?: string;
+  date?: string;
+  startTime?: string;
+  endTime?: string;
+  score?: number;
+  dayLoadCount?: number;
+  availabilityState?: 'Available' | 'Busy' | 'Unknown';
+  conflicts?: ConflictInfo[];
+  explanation: string;
+  requiresConfirmation: boolean;
+  action?: CoordinatorActionResponse['proposedAction'];
+}
+
 export interface CoordinatorActionResponse {
-  engine: 'amazon-bedrock' | 'deterministic-nlp-fallback';
+  engine: 'google-gemini' | 'amazon-bedrock' | 'deterministic-nlp-fallback';
   intent: string;
   requiresConfirmation: boolean;
   reply: string;
@@ -374,9 +409,16 @@ export interface CoordinatorActionResponse {
   recommendedMemberName?: string;
   reasoning: string[];
   conflictsDetected?: ConflictInfo[];
+  recommendations?: CoordinatorRecommendation[];
   proposedAction?: {
-    type: 'assign_responsibility' | 'create_event' | 'create_task' | 'create_festive_plan';
+    type:
+      | 'assign_responsibility'
+      | 'create_event'
+      | 'create_task'
+      | 'create_festive_plan'
+      | 'reschedule_event';
     title: string;
+    eventId?: string;
     memberId?: string;
     assignedToId?: string;
     beneficiaryId?: string;

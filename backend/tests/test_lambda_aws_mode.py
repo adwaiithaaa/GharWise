@@ -227,7 +227,18 @@ def test_aws_household_creation_invite_join_and_cognito_mapping():
         assert founder_item["GSI1PK"] == "USER#cognito-sub-1"
         assert founder_item["GSI1SK"] == f"HOUSEHOLD#{hh['id']}"
 
-        # 2. Invite lookup uses GSI2 (zero scans!)
+        assert hh["id"].startswith("hh-") and len(hh["id"]) > 20
+        assert len(hh["inviteCode"]) >= 32
+
+        # 2. Invitation preview resolves the household without accepting a client household ID.
+        preview_resp = lh.lambda_handler(_jwt_event(
+            "POST", "/api/households/invitations/preview", sub="cognito-sub-preview",
+            body={"inviteCode": hh["inviteCode"]},
+        ))
+        assert preview_resp["statusCode"] == 200
+        assert json.loads(preview_resp["body"])["householdId"] == hh["id"]
+
+        # Invite lookup uses the registry / legacy index (zero scans).
         scans_before = table.scan_calls
         found = repo.find_household_by_invite(hh["inviteCode"])
         assert found is not None
@@ -250,7 +261,7 @@ def test_aws_household_creation_invite_join_and_cognito_mapping():
         assert joined["member"]["cognitoSub"] == "cognito-sub-2"
         assert joined["member"]["role"] == "Member"  # Admin elevation blocked
 
-        # 4. Duplicate membership attempt by same Cognito user is rejected (409)
+        # 4. Duplicate submissions are idempotent and do not create another membership.
         dup_resp = lh.lambda_handler(
             _jwt_event(
                 "POST",
@@ -261,7 +272,16 @@ def test_aws_household_creation_invite_join_and_cognito_mapping():
                 body={"inviteCode": hh["inviteCode"], "role": "Parent"},
             )
         )
-        assert dup_resp["statusCode"] == 409
+        assert dup_resp["statusCode"] == 200
+        assert json.loads(dup_resp["body"])["member"]["id"] == joined["member"]["id"]
+
+        second_resp = lh.lambda_handler(_jwt_event(
+            "POST", "/api/households/join", sub="cognito-sub-3",
+            body={"inviteCode": hh["inviteCode"], "role": "Member"},
+        ))
+        assert second_resp["statusCode"] == 201
+        assert json.loads(second_resp["body"])["household"]["id"] == hh["id"]
+        assert len(repo.get_household_bundle(hh["id"])["members"]) == 3
 
         # 5. Single-membership auto-resolution without X-Household-Id header
         ws_resp = lh.lambda_handler(
@@ -272,6 +292,25 @@ def test_aws_household_creation_invite_join_and_cognito_mapping():
         assert ws["household"]["id"] == hh["id"]
         assert ws["currentMember"]["id"] == joined["member"]["id"]
         assert ws["currentMember"]["cognitoSub"] == "cognito-sub-2"
+
+        invalid_preview = lh.lambda_handler(_jwt_event(
+            "POST", "/api/households/invitations/preview", sub="cognito-sub-preview",
+            body={"inviteCode": "NOT-A-REAL-CODE"},
+        ))
+        assert invalid_preview["statusCode"] == 404
+
+        rotate_resp = lh.lambda_handler(_jwt_event(
+            "POST", "/api/households/invitation-code/regenerate", sub="cognito-sub-1",
+            headers={"Origin": "http://localhost:5173", "X-Household-Id": hh["id"]},
+        ))
+        assert rotate_resp["statusCode"] == 200
+        rotated_household = json.loads(rotate_resp["body"])["household"]
+        assert rotated_household["inviteCode"] != hh["inviteCode"]
+        revoked_preview = lh.lambda_handler(_jwt_event(
+            "POST", "/api/households/invitations/preview", sub="cognito-sub-preview",
+            body={"inviteCode": hh["inviteCode"]},
+        ))
+        assert revoked_preview["statusCode"] == 404
     finally:
         lh._CONFIG, lh._REPO = old_cfg, old_repo
 
@@ -1531,3 +1570,634 @@ def test_aws_bills_tesseract_image_and_scanned_pdf_ocr_no_demo_fallback(monkeypa
             s3_client=fake_s3,
         )
     assert exc_503.value.status_code in (503, 422)
+
+
+def test_aws_event_task_patch_suggestion_persistence_and_coordinate_privacy():
+    table = FakeDynamoTable()
+    cfg = _aws_config(bedrock_enabled=False)
+    repo, old_cfg, old_repo = _with_aws_lambda(cfg, table)
+    try:
+        # Household: Admin founder + Member + Child
+        hh_resp = json.loads(
+            lh.lambda_handler(
+                _jwt_event(
+                    "POST",
+                    "/api/households",
+                    sub="sub-admin",
+                    email="admin@gharwise.test",
+                    name="Priya",
+                    body={"name": "Sharma Home"},
+                )
+            )["body"]
+        )
+        hh = hh_resp["household"]
+        admin = hh_resp["member"]
+
+        member = json.loads(
+            lh.lambda_handler(
+                _jwt_event(
+                    "POST",
+                    "/api/households/join",
+                    sub="sub-member",
+                    email="vikram@gharwise.test",
+                    name="Vikram",
+                    body={"inviteCode": hh["inviteCode"], "role": "Member"},
+                )
+            )["body"]
+        )["member"]
+
+        child = json.loads(
+            lh.lambda_handler(
+                _jwt_event(
+                    "POST",
+                    "/api/households/join",
+                    sub="sub-child",
+                    email="child@gharwise.test",
+                    name="Child",
+                    body={"inviteCode": hh["inviteCode"], "role": "Child"},
+                )
+            )["body"]
+        )["member"]
+        assert child["role"] == "Member"
+        child_promoted = lh.lambda_handler(_jwt_event(
+            "PATCH", f"/api/members/{child['id']}", sub="sub-admin", body={"role": "Child"},
+        ))
+        assert child_promoted["statusCode"] == 200
+        child = json.loads(child_promoted["body"])["member"]
+
+        # --- Events PATCH ---
+        event = json.loads(
+            lh.lambda_handler(
+                _jwt_event(
+                    "POST",
+                    "/api/events",
+                    sub="sub-admin",
+                    body={
+                        "title": "Parent-Teacher Meeting",
+                        "date": "2026-12-21",
+                        "startTime": "10:00",
+                        "endTime": "11:00",
+                        "memberId": admin["id"],
+                        "category": "Appointment",
+                    },
+                )
+            )["body"]
+        )["event"]
+
+        # Admin reschedules event -> 200
+        patch_ok = lh.lambda_handler(
+            _jwt_event(
+                "PATCH",
+                f"/api/events/{event['id']}",
+                sub="sub-admin",
+                body={"startTime": "14:00", "endTime": "15:00", "location": "School"},
+            )
+        )
+        assert patch_ok["statusCode"] == 200
+        patched_event = json.loads(patch_ok["body"])["event"]
+        assert patched_event["startTime"] == "14:00"
+        assert patched_event["location"] == "School"
+
+        # Member (not owner, no edit_any_event) -> 403
+        denied = lh.lambda_handler(
+            _jwt_event(
+                "PATCH",
+                f"/api/events/{event['id']}",
+                sub="sub-member",
+                body={"title": "Hijacked"},
+            )
+        )
+        assert denied["statusCode"] == 403
+
+        # Child -> 403
+        child_denied = lh.lambda_handler(
+            _jwt_event(
+                "PATCH",
+                f"/api/events/{event['id']}",
+                sub="sub-child",
+                body={"title": "Hijacked"},
+            )
+        )
+        assert child_denied["statusCode"] == 403
+
+        # Member cannot reassign even on own event
+        own_ev = json.loads(
+            lh.lambda_handler(
+                _jwt_event(
+                    "POST",
+                    "/api/events",
+                    sub="sub-member",
+                    body={
+                        "title": "Vikram Errand",
+                        "date": "2026-12-22",
+                        "startTime": "09:00",
+                        "endTime": "10:00",
+                    },
+                )
+            )["body"]
+        )["event"]
+        reassign_denied = lh.lambda_handler(
+            _jwt_event(
+                "PATCH",
+                f"/api/events/{own_ev['id']}",
+                sub="sub-member",
+                body={"assignedToId": admin["id"]},
+            )
+        )
+        assert reassign_denied["statusCode"] == 403
+
+        # Admin CAN reassign ownership fields
+        reassign_ok = lh.lambda_handler(
+            _jwt_event(
+                "PATCH",
+                f"/api/events/{event['id']}",
+                sub="sub-admin",
+                body={"assignedToId": member["id"], "status": "Needs Driver"},
+            )
+        )
+        assert reassign_ok["statusCode"] == 200
+        assert json.loads(reassign_ok["body"])["event"]["assignedToId"] == member["id"]
+
+        # Conflict rejection: admin has another event 16:00-17:00 same day
+        lh.lambda_handler(
+            _jwt_event(
+                "POST",
+                "/api/events",
+                sub="sub-admin",
+                body={
+                    "title": "Doctor Appointment",
+                    "date": "2026-12-21",
+                    "startTime": "16:00",
+                    "endTime": "17:00",
+                    "memberId": admin["id"],
+                },
+            )
+        )
+        conflict_resp = lh.lambda_handler(
+            _jwt_event(
+                "PATCH",
+                f"/api/events/{event['id']}",
+                sub="sub-admin",
+                body={
+                    "memberId": admin["id"],
+                    "date": "2026-12-21",
+                    "startTime": "16:30",
+                    "endTime": "17:30",
+                },
+            )
+        )
+        assert conflict_resp["statusCode"] == 409
+        conflict_body = json.loads(conflict_resp["body"])
+        assert conflict_body["conflicts"]
+
+        # Invalid payload -> 400
+        bad_resp = lh.lambda_handler(
+            _jwt_event(
+                "PATCH",
+                f"/api/events/{event['id']}",
+                sub="sub-admin",
+                body={"visibility": "everyone"},
+            )
+        )
+        assert bad_resp["statusCode"] == 400
+
+        # --- Tasks PATCH ---
+        task = json.loads(
+            lh.lambda_handler(
+                _jwt_event(
+                    "POST",
+                    "/api/tasks",
+                    sub="sub-admin",
+                    body={
+                        "title": "Buy groceries",
+                        "assignedToId": member["id"],
+                        "dueDate": "2026-12-25",
+                        "priority": "High",
+                    },
+                )
+            )["body"]
+        )["task"]
+
+        # Assignee (Member) can mark Completed
+        done_resp = lh.lambda_handler(
+            _jwt_event(
+                "PATCH",
+                f"/api/tasks/{task['id']}",
+                sub="sub-member",
+                body={"status": "Completed"},
+            )
+        )
+        assert done_resp["statusCode"] == 200
+        assert json.loads(done_resp["body"])["task"]["status"] == "Completed"
+        refreshed_task = next(t for t in repo.get_household_bundle(hh["id"])["tasks"] if t["id"] == task["id"])
+        assert refreshed_task["status"] == "Completed"
+        workspace_refresh = lh.lambda_handler(_jwt_event("GET", "/api/workspace", sub="sub-member"))
+        refreshed_workspace_tasks = json.loads(workspace_refresh["body"])["tasks"]
+        assert next(t for t in refreshed_workspace_tasks if t["id"] == task["id"])["status"] == "Completed"
+
+        # Assignee cannot reassign -> 403
+        reassign_task_denied = lh.lambda_handler(
+            _jwt_event(
+                "PATCH",
+                f"/api/tasks/{task['id']}",
+                sub="sub-member",
+                body={"assignedToId": admin["id"]},
+            )
+        )
+        assert reassign_task_denied["statusCode"] == 403
+
+        # Unrelated Child cannot modify -> 403
+        child_task_denied = lh.lambda_handler(
+            _jwt_event(
+                "PATCH",
+                f"/api/tasks/{task['id']}",
+                sub="sub-child",
+                body={"status": "Pending"},
+            )
+        )
+        assert child_task_denied["statusCode"] == 403
+
+        # Admin (assign_any_task) CAN reassign
+        task_reassign = lh.lambda_handler(
+            _jwt_event(
+                "PATCH",
+                f"/api/tasks/{task['id']}",
+                sub="sub-admin",
+                body={"assignedToId": child["id"]},
+            )
+        )
+        assert task_reassign["statusCode"] == 200
+        assert json.loads(task_reassign["body"])["task"]["assignedToId"] == child["id"]
+
+        # --- Task DELETE is household-scoped and enforces task RBAC ---
+        deletable_task = json.loads(lh.lambda_handler(
+            _jwt_event("POST", "/api/tasks", sub="sub-admin", body={
+                "title": "Delete permission check", "assignedToId": admin["id"],
+                "dueDate": "2026-12-25", "priority": "Medium",
+            })
+        )["body"])["task"]
+        child_delete_denied = lh.lambda_handler(_jwt_event(
+            "DELETE", f"/api/tasks/{deletable_task['id']}", sub="sub-child"
+        ))
+        assert child_delete_denied["statusCode"] == 403
+        assert any(t["id"] == deletable_task["id"] for t in repo.get_household_bundle(hh["id"])["tasks"])
+
+        child_assigned_task = json.loads(lh.lambda_handler(
+            _jwt_event("POST", "/api/tasks", sub="sub-admin", body={
+                "title": "Child assigned task", "assignedToId": child["id"],
+                "dueDate": "2026-12-25", "priority": "Medium",
+            })
+        )["body"])["task"]
+        assigned_child_delete_denied = lh.lambda_handler(_jwt_event(
+            "DELETE", f"/api/tasks/{child_assigned_task['id']}", sub="sub-child"
+        ))
+        assert assigned_child_delete_denied["statusCode"] == 403
+        assert any(t["id"] == child_assigned_task["id"] for t in repo.get_household_bundle(hh["id"])["tasks"])
+
+        member_delete_denied = lh.lambda_handler(_jwt_event(
+            "DELETE", f"/api/tasks/{deletable_task['id']}", sub="sub-member"
+        ))
+        assert member_delete_denied["statusCode"] == 403
+
+        admin_delete = lh.lambda_handler(_jwt_event(
+            "DELETE", f"/api/tasks/{deletable_task['id']}", sub="sub-admin"
+        ))
+        assert admin_delete["statusCode"] == 200
+        assert json.loads(admin_delete["body"])["deleted"] is True
+        assert not any(t["id"] == deletable_task["id"] for t in repo.get_household_bundle(hh["id"])["tasks"])
+        missing_delete = lh.lambda_handler(_jwt_event(
+            "DELETE", f"/api/tasks/{deletable_task['id']}", sub="sub-admin"
+        ))
+        assert missing_delete["statusCode"] == 404
+
+        # --- Suggestion confirm persists relatedEventId ---
+        driver_event = {
+            "id": "evt-driver-1",
+            "householdId": hh["id"],
+            "title": "School Pickup",
+            "memberId": admin["id"],
+            "assignedToId": None,
+            "date": "2026-12-23",
+            "startTime": "15:00",
+            "endTime": "15:30",
+            "category": "Family",
+            "recurrence": "none",
+            "reminderMinutes": 15,
+            "visibility": "full",
+            "status": "Needs Driver",
+        }
+        repo.put_entity("events", driver_event, "EVENT")
+        suggestion = {
+            "id": "sug-1",
+            "householdId": hh["id"],
+            "title": "Drive School Pickup",
+            "summary": "Need a driver",
+            "recommendedMemberId": member["id"],
+            "relatedEventId": "evt-driver-1",
+            "date": "2026-12-23",
+            "startTime": "15:00",
+            "endTime": "15:30",
+            "status": "pending",
+            "reasoning": ["test"],
+            "createdAt": "2026-12-20T00:00:00Z",
+        }
+        repo.put_entity("suggestions", suggestion, "SUGGESTION")
+
+        confirm_resp = lh.lambda_handler(
+            _jwt_event(
+                "POST",
+                "/api/suggestions/confirm",
+                sub="sub-admin",
+                body={"suggestionId": "sug-1", "decision": "accept"},
+            )
+        )
+        assert confirm_resp["statusCode"] == 200
+        confirm_body = json.loads(confirm_resp["body"])
+        assert confirm_body["updatedEvent"]["assignedToId"] == member["id"]
+        assert confirm_body["updatedEvent"]["status"] == "Confirmed"
+
+        persisted = repo.get_household_bundle(hh["id"])
+        stored_event = next(e for e in persisted["events"] if e["id"] == "evt-driver-1")
+        assert stored_event["assignedToId"] == member["id"]
+        assert stored_event["status"] == "Confirmed"
+
+        suggestion2 = {**suggestion, "id": "sug-2", "status": "pending"}
+        repo.put_entity("suggestions", suggestion2, "SUGGESTION")
+        denied_reassign = lh.lambda_handler(
+            _jwt_event(
+                "POST",
+                "/api/suggestions/confirm",
+                sub="sub-member",
+                body={"suggestionId": "sug-2", "decision": "modify", "assignedToId": admin["id"]},
+            )
+        )
+        assert denied_reassign["statusCode"] == 403
+        pending_again = next(s for s in repo.get_household_bundle(hh["id"])["suggestions"] if s["id"] == "sug-2")
+        assert pending_again["status"] == "pending"
+
+        # --- Coordinate privacy: private 'available' schedule must not leak ---
+        priv_resp = lh.lambda_handler(
+            _jwt_event(
+                "POST",
+                "/api/schedules",
+                sub="sub-member",
+                body={
+                    "title": "Secret Available Window",
+                    "category": "Personal",
+                    "entryType": "available",
+                    "date": "2026-12-24",
+                    "startTime": "19:00",
+                    "endTime": "21:00",
+                    "visibility": "private",
+                },
+            )
+        )
+        assert priv_resp["statusCode"] == 201
+
+        coord_private = json.loads(
+            lh.lambda_handler(
+                _jwt_event(
+                    "POST",
+                    "/api/ai/coordinate",
+                    sub="sub-admin",
+                    body={
+                        "instruction": "Who can pick up groceries at 7:00 PM?",
+                        "referenceDate": "2026-12-24",
+                    },
+                )
+            )["body"]
+        )
+        # Private availability is invisible to Admin -> nobody has confirmed availability
+        assert coord_private.get("recommendedMemberId") != member["id"]
+        assert coord_private["intent"] == "availability_unknown"
+        assert "Secret Available Window" not in json.dumps(coord_private)
+
+        # Control: member flips visibility to 'full' -> now recommendable
+        sched_id = json.loads(priv_resp["body"])["schedule"]["id"]
+        lh.lambda_handler(
+            _jwt_event(
+                "PATCH",
+                f"/api/schedules/{sched_id}",
+                sub="sub-member",
+                body={"visibility": "full"},
+            )
+        )
+        coord_public = json.loads(
+            lh.lambda_handler(
+                _jwt_event(
+                    "POST",
+                    "/api/ai/coordinate",
+                    sub="sub-admin",
+                    body={
+                        "instruction": "Who can pick up groceries at 7:00 PM?",
+                        "referenceDate": "2026-12-24",
+                    },
+                )
+            )["body"]
+        )
+        assert coord_public["intent"] == "coordinate_assignment"
+        assert coord_public["recommendedMemberId"] == member["id"]
+    finally:
+        lh._CONFIG, lh._REPO = old_cfg, old_repo
+
+
+def test_aws_ai_suggestions_scan_persistence_idempotency_and_rbac():
+    table = FakeDynamoTable()
+    cfg = _aws_config(bedrock_enabled=False)
+    repo, old_cfg, old_repo = _with_aws_lambda(cfg, table)
+    try:
+        hh_resp = json.loads(
+            lh.lambda_handler(
+                _jwt_event(
+                    "POST",
+                    "/api/households",
+                    sub="sub-admin",
+                    email="admin@gharwise.test",
+                    name="Priya",
+                    body={"name": "Scan Home"},
+                )
+            )["body"]
+        )
+        hh = hh_resp["household"]
+        admin = hh_resp["member"]
+        member = json.loads(
+            lh.lambda_handler(
+                _jwt_event(
+                    "POST",
+                    "/api/households/join",
+                    sub="sub-member",
+                    email="vikram@gharwise.test",
+                    name="Vikram",
+                    body={"inviteCode": hh["inviteCode"], "role": "Member"},
+                )
+            )["body"]
+        )["member"]
+
+        # Seed: Needs Driver event tomorrow + member declares availability covering it
+        tomorrow = "2026-12-21"
+        repo.put_entity(
+            "events",
+            {
+                "id": "evt-scan-1",
+                "householdId": hh["id"],
+                "title": "Society Function Pickup",
+                "memberId": admin["id"],
+                "assignedToId": None,
+                "date": tomorrow,
+                "startTime": "17:00",
+                "endTime": "17:30",
+                "category": "Family",
+                "recurrence": "none",
+                "reminderMinutes": 15,
+                "visibility": "full",
+                "status": "Needs Driver",
+            },
+            "EVENT",
+        )
+        lh.lambda_handler(
+            _jwt_event(
+                "POST",
+                "/api/schedules",
+                sub="sub-member",
+                body={
+                    "title": "Free evening",
+                    "category": "Personal",
+                    "entryType": "available",
+                    "date": tomorrow,
+                    "startTime": "16:00",
+                    "endTime": "19:00",
+                    "visibility": "full",
+                },
+            )
+        )
+
+        # First scan creates a persisted suggestion
+        scan1 = lh.lambda_handler(
+            _jwt_event(
+                "POST",
+                "/api/ai/suggestions/scan",
+                sub="sub-admin",
+                body={"referenceDate": "2026-12-20", "horizonDays": 14},
+            )
+        )
+        assert scan1["statusCode"] == 200
+        scan1_body = json.loads(scan1["body"])
+        assert scan1_body["created"] >= 1
+        sug = next(s for s in scan1_body["suggestions"] if s["kind"] == "event_assignee")
+        assert sug["relatedEventId"] == "evt-scan-1"
+        assert sug["recommendedMemberId"] == member["id"]
+        assert sug["status"] == "pending"
+        assert sug["dedupeKey"].startswith("event_assignee:")
+
+        # Persisted in DynamoDB as SUGGESTION entity
+        persisted = repo.get_household_bundle(hh["id"])
+        stored = next(s for s in persisted["suggestions"] if s["id"] == sug["id"])
+        assert stored["dedupeKey"] == sug["dedupeKey"]
+
+        # Second scan is idempotent - no duplicates
+        scan2 = lh.lambda_handler(
+            _jwt_event(
+                "POST",
+                "/api/ai/suggestions/scan",
+                sub="sub-admin",
+                body={"referenceDate": "2026-12-20"},
+            )
+        )
+        assert json.loads(scan2["body"])["created"] == 0
+
+        # Member role also holds use_ai_coordinator -> scan allowed
+        scan_member = lh.lambda_handler(
+            _jwt_event(
+                "POST",
+                "/api/ai/suggestions/scan",
+                sub="sub-member",
+                body={"referenceDate": "2026-12-20"},
+            )
+        )
+        assert scan_member["statusCode"] == 200
+        assert json.loads(scan_member["body"])["created"] == 0
+
+        # Unauthenticated -> 401
+        no_jwt = lh.lambda_handler(
+            {"httpMethod": "POST", "path": "/api/ai/suggestions/scan", "headers": {}}
+        )
+        assert no_jwt["statusCode"] == 401
+    finally:
+        lh._CONFIG, lh._REPO = old_cfg, old_repo
+
+
+def test_aws_family_profile_preferences_privacy_and_notification_persistence():
+    table = FakeDynamoTable()
+    cfg = _aws_config()
+    repo, old_cfg, old_repo = _with_aws_lambda(cfg, table)
+    try:
+        created = json.loads(lh.lambda_handler(_jwt_event(
+            "POST", "/api/households", sub="family-admin", name="Admin",
+            body={"name": "Family API Home"},
+        ))["body"])
+        household = created["household"]
+        admin = created["member"]
+        joined = json.loads(lh.lambda_handler(_jwt_event(
+            "POST", "/api/households/join", sub="family-member", name="Member",
+            body={"inviteCode": household["inviteCode"], "role": "Admin"},
+        ))["body"])
+        member = joined["member"]
+        assert member["role"] == "Member"
+
+        last_admin = lh.lambda_handler(_jwt_event(
+            "PATCH", f"/api/members/{admin['id']}", sub="family-admin", body={"role": "Parent"},
+        ))
+        assert last_admin["statusCode"] == 409
+        invalid_role = lh.lambda_handler(_jwt_event(
+            "PATCH", f"/api/members/{member['id']}", sub="family-admin", body={"role": "Owner"},
+        ))
+        assert invalid_role["statusCode"] == 400
+        unauthorized_role = lh.lambda_handler(_jwt_event(
+            "PATCH", f"/api/members/{admin['id']}", sub="family-member", body={"role": "Admin"},
+        ))
+        assert unauthorized_role["statusCode"] == 403
+
+        visibility = lh.lambda_handler(_jwt_event(
+            "PATCH", f"/api/members/{member['id']}", sub="family-member",
+            body={"scheduleVisibility": "private"},
+        ))
+        assert visibility["statusCode"] == 200
+        other_visibility = lh.lambda_handler(_jwt_event(
+            "PATCH", f"/api/members/{admin['id']}", sub="family-member",
+            body={"scheduleVisibility": "private"},
+        ))
+        assert other_visibility["statusCode"] == 403
+
+        profile = lh.lambda_handler(_jwt_event(
+            "PATCH", "/api/profile", sub="family-member", body={"displayName": "New Name"},
+        ))
+        assert profile["statusCode"] == 200
+        invalid_profile = lh.lambda_handler(_jwt_event(
+            "PATCH", "/api/profile", sub="family-member", body={"displayName": " "},
+        ))
+        assert invalid_profile["statusCode"] == 400
+        prefs = {"dateFormat": "YYYY-MM-DD", "timeFormat": "24h", "notifications": {"reminders": False}}
+        saved_preferences = lh.lambda_handler(_jwt_event(
+            "PATCH", "/api/profile/preferences", sub="family-member", body={"preferences": prefs},
+        ))
+        assert saved_preferences["statusCode"] == 200
+        assert json.loads(saved_preferences["body"])["member"]["preferences"]["timeFormat"] == "24h"
+
+        notification = {"id": "not-family", "householdId": household["id"], "title": "Hello", "message": "Test", "type": "task", "read": False, "channel": "in-app", "createdAt": "now"}
+        repo.put_entity("notifications", notification, "NOTIFICATION")
+        marked = lh.lambda_handler(_jwt_event("POST", "/api/notifications/read", sub="family-member"))
+        assert marked["statusCode"] == 200
+        stored = repo.get_entity("notifications", household["id"], "not-family", "NOTIFICATION")
+        assert stored["readBy"] == [member["id"]]
+
+        changed_role = lh.lambda_handler(_jwt_event(
+            "PATCH", f"/api/members/{member['id']}", sub="family-admin", body={"role": "Child"},
+        ))
+        assert changed_role["statusCode"] == 200
+        child_task = lh.lambda_handler(_jwt_event(
+            "POST", "/api/tasks", sub="family-member",
+            body={"title": "Should be denied", "assignedToId": member["id"]},
+        ))
+        assert child_task["statusCode"] == 403
+    finally:
+        lh._CONFIG, lh._REPO = old_cfg, old_repo

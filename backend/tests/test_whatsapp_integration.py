@@ -125,6 +125,123 @@ def test_whatsapp_webhook_verification_and_signature(tmp_path):
         fastapi_app._REPO = old_repo
 
 
+def test_fastapi_task_delete_checks_permissions_and_persistence(tmp_path):
+    old_cfg = fastapi_app._CONFIG
+    old_repo = fastapi_app._REPO
+    try:
+        fastapi_app._CONFIG = _wa_config(configured=False)
+        fastapi_app._REPO = _fresh_repo(tmp_path)
+        client = TestClient(fastapi_app.app)
+        task = client.post(
+            "/api/tasks",
+            headers={"X-Demo-User-Id": "mem-adwaitha", "X-Household-Id": "hh-sharma"},
+            json={"title": "Temporary task", "assignedToId": "mem-adwaitha"},
+        )
+        assert task.status_code == 201
+        task_id = task.json()["task"]["id"]
+
+        denied = client.delete(
+            f"/api/tasks/{task_id}",
+            headers={"X-Demo-User-Id": "mem-aarav", "X-Household-Id": "hh-sharma"},
+        )
+        assert denied.status_code == 403
+
+        child_task = client.post(
+            "/api/tasks",
+            headers={"X-Demo-User-Id": "mem-adwaitha", "X-Household-Id": "hh-sharma"},
+            json={"title": "Child assigned task", "assignedToId": "mem-aarav"},
+        )
+        child_task_id = child_task.json()["task"]["id"]
+        child_delete_denied = client.delete(
+            f"/api/tasks/{child_task_id}",
+            headers={"X-Demo-User-Id": "mem-aarav", "X-Household-Id": "hh-sharma"},
+        )
+        assert child_delete_denied.status_code == 403
+        assert any(task["id"] == child_task_id for task in client.get(
+            "/api/workspace",
+            headers={"X-Demo-User-Id": "mem-aarav", "X-Household-Id": "hh-sharma"},
+        ).json()["tasks"])
+
+        deleted = client.delete(
+            f"/api/tasks/{task_id}",
+            headers={"X-Demo-User-Id": "mem-adwaitha", "X-Household-Id": "hh-sharma"},
+        )
+        assert deleted.status_code == 200
+        refreshed = client.get(
+            "/api/workspace",
+            headers={"X-Demo-User-Id": "mem-adwaitha", "X-Household-Id": "hh-sharma"},
+        )
+        assert all(item["id"] != task_id for item in refreshed.json()["tasks"])
+        assert client.delete(
+            f"/api/tasks/{task_id}",
+            headers={"X-Demo-User-Id": "mem-adwaitha", "X-Household-Id": "hh-sharma"},
+        ).status_code == 404
+    finally:
+        fastapi_app._CONFIG = old_cfg
+        fastapi_app._REPO = old_repo
+
+
+def test_fastapi_family_role_visibility_profile_preferences_and_notifications(tmp_path):
+    old_cfg = fastapi_app._CONFIG
+    old_repo = fastapi_app._REPO
+    try:
+        fastapi_app._CONFIG = _wa_config(configured=False)
+        fastapi_app._REPO = _fresh_repo(tmp_path)
+        client = TestClient(fastapi_app.app)
+        admin_headers = {"X-Demo-User-Id": "mem-adwaitha", "X-Household-Id": "hh-sharma"}
+        member_headers = {"X-Demo-User-Id": "mem-rohan", "X-Household-Id": "hh-sharma"}
+
+        last_admin = client.patch("/api/members/mem-adwaitha", headers=admin_headers, json={"role": "Parent"})
+        assert last_admin.status_code == 409
+        denied_role = client.patch("/api/members/mem-aarav", headers=member_headers, json={"role": "Member"})
+        assert denied_role.status_code == 403
+        invalid_role = client.patch("/api/members/mem-aarav", headers=admin_headers, json={"role": "Owner"})
+        assert invalid_role.status_code == 400
+
+        changed_role = client.patch("/api/members/mem-aarav", headers=admin_headers, json={"role": "Member"})
+        assert changed_role.status_code == 200
+        assert client.get("/api/workspace", headers={"X-Demo-User-Id": "mem-aarav", "X-Household-Id": "hh-sharma"}).json()["currentMember"]["role"] == "Member"
+        private = client.patch("/api/members/mem-aarav", headers={"X-Demo-User-Id": "mem-aarav", "X-Household-Id": "hh-sharma"}, json={"scheduleVisibility": "private"})
+        assert private.status_code == 200
+        hidden_workspace = client.get("/api/workspace", headers=admin_headers).json()
+        assert all(event.get("memberId") != "mem-aarav" for event in hidden_workspace["events"])
+        other_visibility = client.patch("/api/members/mem-rohan", headers={"X-Demo-User-Id": "mem-aarav", "X-Household-Id": "hh-sharma"}, json={"scheduleVisibility": "private"})
+        assert other_visibility.status_code == 403
+
+        saved_profile = client.patch("/api/profile", headers=member_headers, json={"displayName": "Rohan Updated"})
+        assert saved_profile.status_code == 200
+        bad_profile = client.patch("/api/profile", headers=member_headers, json={"displayName": " "})
+        assert bad_profile.status_code == 400
+        preferences = {"dateFormat": "YYYY-MM-DD", "timeFormat": "24h", "notifications": {"reminders": False}}
+        saved_preferences = client.patch("/api/profile/preferences", headers=member_headers, json={"preferences": preferences})
+        assert saved_preferences.status_code == 200
+        assert client.get("/api/workspace", headers=member_headers).json()["currentMember"]["preferences"]["timeFormat"] == "24h"
+
+        before = client.get("/api/workspace", headers=member_headers).json()["notifications"]
+        assert client.post("/api/notifications/read", headers=member_headers).status_code == 200
+        after = client.get("/api/workspace", headers=member_headers).json()["notifications"]
+        assert all(notification["read"] for notification in after)
+        if before:
+            admin_notifications = client.get("/api/workspace", headers=admin_headers).json()["notifications"]
+            assert any(not notification["read"] for notification in admin_notifications)
+
+        isolated = client.patch("/api/members/mem-aarav", headers={"X-Demo-User-Id": "mem-adwaitha", "X-Household-Id": "hh-patel"}, json={"role": "Parent"})
+        assert isolated.status_code in (403, 404)
+
+        event = client.post("/api/events", headers=admin_headers, json={
+            "title": "Event delete check", "memberId": "mem-adwaitha", "date": "2026-12-24",
+            "startTime": "11:00", "endTime": "12:00", "category": "Family",
+        }).json()["event"]
+        denied_event_delete = client.delete(f"/api/events/{event['id']}", headers={"X-Demo-User-Id": "mem-aarav", "X-Household-Id": "hh-sharma"})
+        assert denied_event_delete.status_code == 403
+        deleted_event = client.delete(f"/api/events/{event['id']}", headers=admin_headers)
+        assert deleted_event.status_code == 200
+        assert client.delete(f"/api/events/{event['id']}", headers=admin_headers).status_code == 404
+    finally:
+        fastapi_app._CONFIG = old_cfg
+        fastapi_app._REPO = old_repo
+
+
 def test_whatsapp_verified_sender_extraction_confirm_and_duplicates(tmp_path):
     repo = _fresh_repo(tmp_path)
     cfg = _wa_config(configured=True)

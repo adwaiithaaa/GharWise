@@ -20,13 +20,13 @@ import {
   addDaysISO,
   detectConflicts,
   eventOccursOnDate,
-  formatTime12h,
   toMinutes,
 } from '../../services/coordinatorEngine';
 import { MemberAvatar } from '../common/Illustrations';
 import { StatusBadge } from '../common/StatusBadge';
 import { QuickEventModal } from '../dashboard/QuickModals';
 import { MyScheduleSection } from './MyScheduleSection';
+import { formatDateForPreference, formatTimeForPreference } from '../../utils/userPreferences';
 
 export const CalendarPage: React.FC = () => {
   const {
@@ -37,6 +37,7 @@ export const CalendarPage: React.FC = () => {
     calendarSection,
     setCalendarSection,
     members,
+    accountPreferences,
     deleteEvent,
     can,
   } = useGharWise();
@@ -44,6 +45,7 @@ export const CalendarPage: React.FC = () => {
   const [selectedDate, setSelectedDate] = useState<string>(getTodayISO());
   const [filterMemberId, setFilterMemberId] = useState<string>('all');
   const [createOpen, setCreateOpen] = useState(false);
+  const formatTime12h = (value: string) => formatTimeForPreference(value, accountPreferences.timeFormat);
 
   const filteredEvents = useMemo(() => {
     return visibleEvents.filter(
@@ -273,7 +275,7 @@ export const CalendarPage: React.FC = () => {
             >
               <ChevronRight className="h-4 w-4" />
             </button>
-            <span className="ml-2 text-sm font-bold text-[#1E2B24]">{selectedDate}</span>
+            <span className="ml-2 text-sm font-bold text-[#1E2B24]">{formatDateForPreference(selectedDate, accountPreferences.dateFormat)}</span>
           </div>
         </div>
 
@@ -316,7 +318,7 @@ export const CalendarPage: React.FC = () => {
           {filteredEvents.filter((e) => eventOccursOnDate(e, selectedDate)).length === 0 && (
             <div className="rounded-3xl bg-white border border-[#EAE3D2] p-10 text-center text-sm text-[#6A7970]">
               <CalendarIcon className="h-8 w-8 mx-auto mb-2 text-[#85C09D]" />
-              No events scheduled on {selectedDate}.
+              No events scheduled on {formatDateForPreference(selectedDate, accountPreferences.dateFormat)}.
             </div>
           )}
         </div>

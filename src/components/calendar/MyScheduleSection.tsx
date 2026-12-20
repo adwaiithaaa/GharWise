@@ -20,7 +20,6 @@ import {
   addDaysISO,
   buildHouseholdAvailabilityOverview,
   detectConflicts,
-  formatTime12h,
   getMemberAvailabilityStatus,
   toHHMM,
   toMinutes,
@@ -36,6 +35,7 @@ import {
 } from '../../types';
 import { MemberAvatar } from '../common/Illustrations';
 import { StatusBadge } from '../common/StatusBadge';
+import { formatDateForPreference, formatTimeForPreference } from '../../utils/userPreferences';
 
 const CATEGORIES: PersonalScheduleCategory[] = ['College', 'Work', 'Classes', 'Personal', 'Other'];
 
@@ -61,6 +61,7 @@ export const MyScheduleSection: React.FC = () => {
   const {
     isApiMode,
     currentUser,
+    accountPreferences,
     members,
     allHouseholdEvents,
     visibleEvents,
@@ -74,6 +75,7 @@ export const MyScheduleSection: React.FC = () => {
   } = useGharWise();
 
   const today = getTodayISO();
+  const formatTime12h = (value: string) => formatTimeForPreference(value, accountPreferences.timeFormat);
   const now = new Date();
   const currentHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
   const defaultQueryEnd =
@@ -734,7 +736,7 @@ export const MyScheduleSection: React.FC = () => {
                               {entry.endDate ? ` to ${entry.endDate}` : ' (ongoing)'}
                             </span>
                           ) : (
-                            <span>Date: {entry.date}</span>
+                            <span>Date: {formatDateForPreference(entry.date, accountPreferences.dateFormat)}</span>
                           )}
                           {entry.visibility && entry.visibility !== 'full' && (
                             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F1ECE0] text-[#56635B] text-[10px] font-semibold">
@@ -985,7 +987,7 @@ export const MyScheduleSection: React.FC = () => {
                                       {w.endDate ? ` to ${w.endDate}` : ' (ongoing)'}
                                     </span>
                                   ) : (
-                                    <span>Date: {w.date}</span>
+                                    <span>Date: {formatDateForPreference(w.date, accountPreferences.dateFormat)}</span>
                                   )}
                                   {w.isRedacted && (
                                     <span className="inline-flex items-center gap-1 text-[#56635B]">
@@ -1036,8 +1038,8 @@ export const MyScheduleSection: React.FC = () => {
                                           b.endDate ? ` to ${b.endDate}` : '+'
                                         })`
                                       : b.isRecurring && b.recurrence
-                                      ? `${b.recurrence} from ${b.date}`
-                                      : b.date}
+                                      ? `${b.recurrence} from ${formatDateForPreference(b.date, accountPreferences.dateFormat)}`
+                                      : formatDateForPreference(b.date, accountPreferences.dateFormat)}
                                   </span>
                                 </div>
                                 <div className="flex items-center gap-1.5">

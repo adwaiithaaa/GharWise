@@ -2,6 +2,7 @@
 
 import json
 import re
+import uuid
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -197,6 +198,165 @@ def validate_grocery_payload(
         "notes": notes,
     }
     return normalized, None
+
+
+EVENT_CATEGORIES = ("Work", "Class", "Family", "Appointment", "Festival", "Errand")
+EVENT_RECURRENCES = ("none", "daily", "weekdays", "weekly", "monthly")
+EVENT_STATUSES = ("Confirmed", "Needs Driver", "Scheduled", "Planning")
+TASK_PRIORITIES = ("High", "Medium", "Low")
+TASK_STATUSES = ("Pending", "Completed")
+
+_EVENT_PATCH_KEYS = (
+    "title",
+    "memberId",
+    "assignedToId",
+    "date",
+    "startTime",
+    "endTime",
+    "category",
+    "location",
+    "recurrence",
+    "reminderMinutes",
+    "visibility",
+    "status",
+    "notes",
+)
+
+_TASK_PATCH_KEYS = (
+    "title",
+    "assignedToId",
+    "dueDate",
+    "priority",
+    "category",
+    "status",
+    "accepted",
+    "notes",
+)
+
+
+def _validate_member_ref(value: Any, member_ids: set, field: str) -> Optional[str]:
+    if value is None or value == "":
+        return None
+    ref = str(value).strip()
+    if ref not in member_ids:
+        return f"{field} does not belong to this household."
+    return None
+
+
+def validate_event_update_payload(
+    existing: Dict[str, Any],
+    payload: Dict[str, Any],
+    household_members: List[Dict[str, Any]],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Validate and merge a partial calendar-event update. Returns the full merged event."""
+    merged = dict(existing)
+    for key in _EVENT_PATCH_KEYS:
+        if key in payload:
+            merged[key] = payload[key]
+
+    member_ids = {m.get("id") for m in household_members}
+
+    title = str(merged.get("title") or "").strip()
+    if not title:
+        return None, "Event title is required."
+    if len(title) > 140:
+        return None, "Event title must be 140 characters or fewer."
+
+    date_str = str(merged.get("date") or "").strip()
+    if not _is_valid_iso_date(date_str):
+        return None, "date must be a valid YYYY-MM-DD date."
+
+    start_time = str(merged.get("startTime") or "").strip()
+    end_time = str(merged.get("endTime") or "").strip()
+    if not _is_valid_hhmm(start_time) or not _is_valid_hhmm(end_time):
+        return None, "startTime and endTime must be valid HH:MM (24-hour) times."
+    if start_time == end_time:
+        return None, "startTime and endTime cannot be identical."
+
+    if "category" in payload:
+        category = str(merged.get("category") or "").strip()
+        if category not in EVENT_CATEGORIES:
+            return None, f"Invalid category. Must be one of: {', '.join(EVENT_CATEGORIES)}."
+
+    if "recurrence" in payload:
+        recurrence = str(merged.get("recurrence") or "none").strip()
+        if recurrence not in EVENT_RECURRENCES:
+            return None, f"Invalid recurrence. Must be one of: {', '.join(EVENT_RECURRENCES)}."
+
+    if "status" in payload:
+        status = str(merged.get("status") or "").strip()
+        if status not in EVENT_STATUSES:
+            return None, f"Invalid status. Must be one of: {', '.join(EVENT_STATUSES)}."
+
+    if "visibility" in payload:
+        visibility = str(merged.get("visibility") or "full").strip()
+        if visibility not in SCHEDULE_VISIBILITIES:
+            return None, "Invalid visibility preference."
+
+    for field in ("memberId", "assignedToId"):
+        err = _validate_member_ref(merged.get(field), member_ids, field)
+        if err:
+            return None, err
+
+    if "reminderMinutes" in payload:
+        try:
+            reminder = int(merged.get("reminderMinutes"))
+        except (TypeError, ValueError):
+            return None, "reminderMinutes must be an integer."
+        if reminder < 0 or reminder > 10080:
+            return None, "reminderMinutes must be between 0 and 10080."
+        merged["reminderMinutes"] = reminder
+
+    merged["title"] = title
+    merged["date"] = date_str
+    merged["startTime"] = start_time
+    merged["endTime"] = end_time
+    merged["notes"] = str(merged.get("notes") or "").strip()[:400]
+    return merged, None
+
+
+def validate_task_update_payload(
+    existing: Dict[str, Any],
+    payload: Dict[str, Any],
+    household_members: List[Dict[str, Any]],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Validate and merge a partial household-task update. Returns the full merged task."""
+    merged = dict(existing)
+    for key in _TASK_PATCH_KEYS:
+        if key in payload:
+            merged[key] = payload[key]
+
+    member_ids = {m.get("id") for m in household_members}
+
+    title = str(merged.get("title") or "").strip()
+    if not title:
+        return None, "Task title is required."
+    if len(title) > 140:
+        return None, "Task title must be 140 characters or fewer."
+
+    due_date = str(merged.get("dueDate") or "").strip()
+    if due_date and not _is_valid_iso_date(due_date):
+        return None, "dueDate must be a valid YYYY-MM-DD date."
+
+    if "priority" in payload:
+        priority = str(merged.get("priority") or "Medium").strip()
+        if priority not in TASK_PRIORITIES:
+            return None, f"Invalid priority. Must be one of: {', '.join(TASK_PRIORITIES)}."
+
+    if "status" in payload:
+        status = str(merged.get("status") or "").strip()
+        if status not in TASK_STATUSES:
+            return None, f"Invalid status. Must be one of: {', '.join(TASK_STATUSES)}."
+
+    err = _validate_member_ref(merged.get("assignedToId"), member_ids, "assignedToId")
+    if err:
+        return None, err
+
+    merged["title"] = title
+    merged["dueDate"] = due_date or str(existing.get("dueDate") or "")
+    merged["notes"] = str(merged.get("notes") or "").strip()[:400]
+    merged["accepted"] = bool(merged.get("accepted", existing.get("accepted", False)))
+    return merged, None
 
 
 def _to_minutes(hhmm: str) -> int:
@@ -753,65 +913,1197 @@ def _resolve_date_from_text(text: str, reference_date: str) -> Tuple[str, str]:
     if "tomorrow" in lower:
         d = base + timedelta(days=1)
         return d.strftime("%Y-%m-%d"), "tomorrow"
-    if "sunday" in lower:
-        days_ahead = (6 - base.weekday()) % 7
-        if days_ahead == 0:
-            days_ahead = 7
-        d = base + timedelta(days=days_ahead)
-        return d.strftime("%Y-%m-%d"), "Sunday"
-    if "tuesday" in lower:
-        days_ahead = (1 - base.weekday()) % 7
-        if days_ahead == 0:
-            days_ahead = 7
-        d = base + timedelta(days=days_ahead)
-        return d.strftime("%Y-%m-%d"), "every Tuesday"
+    if "today" in lower or "tonight" in lower:
+        return reference_date, "today"
+    weekday_names = {
+        "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+        "friday": 4, "saturday": 5, "sunday": 6,
+    }
+    for name, idx in weekday_names.items():
+        if name in lower:
+            days_ahead = (idx - base.weekday()) % 7
+            if days_ahead == 0:
+                days_ahead = 7
+            d = base + timedelta(days=days_ahead)
+            return d.strftime("%Y-%m-%d"), name.capitalize()
     return reference_date, "today"
 
 
-def _call_bedrock_if_configured(
-    prompt: str, context_summary: Dict[str, Any], config: Any
+_BEDROCK_INTENTS = {
+    "assign_task",
+    "reschedule_event",
+    "create_event",
+    "bill_lookup",
+    "schedule_summary",
+    "general_question",
+}
+
+_BEDROCK_SYSTEM_PROMPT = (
+    "You are the GharWise AI Family Coordinator intent extractor for a household app. "
+    "Output ONLY a single JSON object with no prose and no markdown. Schema: "
+    '{"intent": "assign_task|reschedule_event|create_event|bill_lookup|schedule_summary|general_question", '
+    '"taskTitle": string|null, "memberName": string|null, "beneficiaryName": string|null, '
+    '"eventTitle": string|null, "date": "YYYY-MM-DD"|null, "startTime": "HH:MM"|null, '
+    '"endTime": "HH:MM"|null, "count": integer|null, "explanation": string|null}. '
+    "Rules: use assign_task when the user asks who should do a task or assignment; "
+    "reschedule_event when moving or finding another time for an existing event; "
+    "create_event for brand-new calendar entries; bill_lookup for bill/payment questions; "
+    "schedule_summary for 'what is planned' questions; general_question otherwise. "
+    "memberName and beneficiaryName must exactly match names in householdContext.members. "
+    "Never output availability states, scores, member ids, or execute any action. "
+    "Never invent people, dates, or events that are not in the context or instruction."
+)
+
+
+def _validate_bedrock_spec(
+    raw: Any,
+    members: List[Dict[str, Any]],
+    events: List[Dict[str, Any]],
+    reference_date: str,
 ) -> Optional[Dict[str, Any]]:
-    """Invoke Amazon Bedrock Converse API only when explicitly configured."""
+    """
+    Validate provider supplied JSON extraction into a safe intent spec.
+    Returns None for malformed output or unsupported intents so the caller
+    falls back to deterministic NLP handling.
+    """
+    if not isinstance(raw, dict):
+        return None
+    intent = str(raw.get("intent") or "").strip()
+    if intent not in _BEDROCK_INTENTS:
+        return None
+
+    def _clean_str(key: str, max_len: int = 140) -> Optional[str]:
+        val = raw.get(key)
+        if not isinstance(val, str):
+            return None
+        val = val.strip()
+        return val[:max_len] if val else None
+
+    def _resolve_member(name: Optional[str]) -> Optional[str]:
+        if not name:
+            return None
+        low = name.strip().lower()
+        for m in members:
+            if (m.get("name") or "").strip().lower() == low or (
+                m.get("displayName") or ""
+            ).strip().lower() == low:
+                return m["id"]
+        return None
+
+    member_name = _clean_str("memberName")
+    beneficiary_name = _clean_str("beneficiaryName")
+    event_title = _clean_str("eventTitle")
+    task_title = _clean_str("taskTitle")
+
+    spec: Dict[str, Any] = {
+        "intent": intent,
+        "memberId": _resolve_member(member_name),
+        "beneficiaryId": _resolve_member(beneficiary_name),
+        "memberName": member_name,
+        "beneficiaryName": beneficiary_name,
+        "eventTitle": event_title,
+        "taskTitle": task_title,
+    }
+
+    raw_date = raw.get("date")
+    if isinstance(raw_date, str) and _is_valid_iso_date(raw_date.strip()):
+        spec["date"] = raw_date.strip()
+
+    for key in ("startTime", "endTime"):
+        val = raw.get(key)
+        if isinstance(val, str) and _is_valid_hhmm(val.strip()):
+            spec[key] = val.strip()
+
+    raw_count = raw.get("count")
+    if isinstance(raw_count, int) and not isinstance(raw_count, bool):
+        spec["count"] = max(1, min(5, raw_count))
+
+    explanation = raw.get("explanation")
+    if isinstance(explanation, str) and explanation.strip():
+        spec["explanation"] = explanation.strip()[:500]
+
+    return spec
+
+
+# Backwards-compatible name for the shared provider-independent validator.
+_validate_intent_spec = _validate_bedrock_spec
+
+
+def _call_bedrock_if_configured(
+    instruction: str,
+    context_summary: Dict[str, Any],
+    config: Any,
+    members: List[Dict[str, Any]],
+    events: List[Dict[str, Any]],
+    reference_date: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    Invoke Amazon Bedrock Converse API for NLU/intent extraction only.
+    Output is strictly validated into an intent spec; Bedrock never decides
+    availability, conflicts, or executes actions. Returns None on any failure.
+    """
     if not getattr(config, "is_bedrock_configured", False):
         return None
     try:
         import boto3  # type: ignore
 
         client = boto3.client("bedrock-runtime", region_name=config.aws_region)
-        system_prompt = (
-            "You are the GharWise AI Family Coordinator. Extract people, dates, times, locations, "
-            "and responsibilities from the user's household instruction. Return ONLY valid JSON with keys: "
-            "intent, summary, confirmationPrompt, reasoning, requiresConfirmation (always true), "
-            "proposedEvent (optional), proposedTask (optional), proposedFestivePlan (optional). "
-            "Never assume someone is willing just because they are free."
-        )
         response = client.converse(
             modelId=config.bedrock_model_id,
-            system=[{"text": system_prompt}],
+            system=[{"text": _BEDROCK_SYSTEM_PROMPT}],
             messages=[
                 {
                     "role": "user",
                     "content": [
                         {
                             "text": json.dumps(
-                                {"instruction": prompt, "householdContext": context_summary}
+                                {"instruction": instruction, "householdContext": context_summary}
                             )
                         }
                     ],
                 }
             ],
-            inferenceConfig={"temperature": 0.2, "maxTokens": 900},
+            inferenceConfig={"temperature": 0.1, "maxTokens": 600},
         )
         text = response["output"]["message"]["content"][0]["text"]
         match = re.search(r"\{.*\}", text, re.DOTALL)
-        if match:
-            parsed = json.loads(match.group(0))
-            parsed["requiresConfirmation"] = True
-            parsed["engine"] = "amazon-bedrock"
-            return parsed
+        if not match:
+            return None
+        return _validate_bedrock_spec(
+            json.loads(match.group(0)), members, events, reference_date
+        )
     except Exception:
         return None
     return None
+
+
+# ---------------------------------------------------------------------------
+# Provider-independent intent extraction
+
+
+def _call_llm_if_configured(
+    instruction: str,
+    context_summary: Dict[str, Any],
+    config: Any,
+    members: List[Dict[str, Any]],
+    events: List[Dict[str, Any]],
+    reference_date: str,
+) -> Optional[Dict[str, Any]]:
+    """Return a validated intent or None to activate deterministic NLP."""
+    if config is None:
+        return None
+    try:
+        from backend.llm_providers import make_provider
+
+        provider_name = getattr(config, "llm_provider", None)
+        if provider_name is None and getattr(config, "is_bedrock_configured", False):
+            provider_name = "bedrock"  # compatibility with existing config callers
+        if provider_name == "bedrock" and not getattr(config, "is_bedrock_configured", False):
+            return None
+        if not provider_name:
+            return None
+        provider = make_provider(config)
+        if provider is None:
+            return None
+        provider_context = context_summary
+        if provider_name == "gemini":
+            provider_context = {
+                "referenceDate": context_summary.get("referenceDate"),
+                "members": [
+                    {"name": m.get("name"), "role": m.get("role")}
+                    for m in context_summary.get("members", [])
+                ],
+                "eventsOnDate": [
+                    {k: event.get(k) for k in ("title", "date", "startTime", "endTime")}
+                    for event in context_summary.get("eventsOnDate", [])
+                ],
+            }
+        raw = provider.extract(instruction, provider_context)
+        validated = _validate_intent_spec(raw, members, events, reference_date)
+        if validated is not None:
+            validated["_provider"] = provider_name
+        return validated
+    except Exception:
+        # Avoid logging provider errors, which can include prompt details.
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: structured recommendations, generic assignment, rescheduling, scan
+# ---------------------------------------------------------------------------
+
+
+def _build_recommendation(
+    candidate: Dict[str, Any],
+    action: Dict[str, Any],
+    explanation: str,
+) -> Dict[str, Any]:
+    member = candidate["member"]
+    return {
+        "memberId": member["id"],
+        "memberName": member.get("name", ""),
+        "role": member.get("role", "Member"),
+        "date": action.get("date"),
+        "startTime": action.get("startTime"),
+        "endTime": action.get("endTime"),
+        "score": candidate.get("score"),
+        "dayLoadCount": candidate.get("dayLoadCount"),
+        "availabilityState": candidate.get("availabilityState", "Unknown"),
+        "conflicts": (candidate.get("conflicts") or [])[:3],
+        "explanation": explanation,
+        "requiresConfirmation": True,
+        "action": action,
+    }
+
+
+def _assignment_action(
+    title: str,
+    member_id: str,
+    date_str: str,
+    start_time: Optional[str],
+    end_time: Optional[str],
+    beneficiary_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    action: Dict[str, Any] = {
+        "type": "assign_responsibility",
+        "title": title,
+        "assignedToId": member_id,
+        "date": date_str,
+        "priority": "High",
+    }
+    if beneficiary_id:
+        action["beneficiaryId"] = beneficiary_id
+    if start_time:
+        action["startTime"] = start_time
+        action["endTime"] = end_time or _to_hhmm(_to_minutes(start_time) + 45)
+    return action
+
+
+def _evaluate_day_level(
+    members: List[Dict[str, Any]],
+    events: List[Dict[str, Any]],
+    personal_schedules: List[Dict[str, Any]],
+    date_str: str,
+) -> List[Dict[str, Any]]:
+    """
+    Day-level availability for requests without a specific time:
+    Available = at least one declared 'available' window that day with zero conflicts.
+    Busy = declared windows all conflict, or the member has commitments but no free window.
+    Unknown = no declared availability information at all.
+    """
+    candidates = []
+    for m in members:
+        if m.get("role") == "Child":
+            continue
+        mid = m["id"]
+        avail_entries = [
+            s
+            for s in personal_schedules
+            if s.get("memberId") == mid
+            and s.get("entryType") == "available"
+            and get_intervals_on_date(s, date_str, is_personal_schedule=True)
+        ]
+        best_window: Optional[Dict[str, Any]] = None
+        best_conflicts: List[Dict[str, Any]] = []
+        for s in avail_entries:
+            conf = detect_conflicts(
+                events,
+                mid,
+                date_str,
+                s["startTime"],
+                s["endTime"],
+                travel_buffer_mins=15,
+                personal_schedules=personal_schedules,
+                exclude_schedule_id=s.get("id"),
+            )
+            if not conf and best_window is None:
+                best_window = s
+                best_conflicts = []
+            elif conf and best_window is None:
+                best_conflicts = conf
+
+        day_events = [
+            e
+            for e in events
+            if (e.get("memberId") == mid or e.get("assignedToId") == mid)
+            and get_intervals_on_date(e, date_str, is_personal_schedule=False)
+        ]
+        day_busy = [
+            s
+            for s in personal_schedules
+            if s.get("memberId") == mid
+            and s.get("entryType", "busy") != "available"
+            and get_intervals_on_date(s, date_str, is_personal_schedule=True)
+        ]
+        load_count = len(day_events) + len(day_busy)
+
+        if best_window is not None:
+            state = "Available"
+            conflicts = []
+        elif avail_entries:
+            state = "Busy"
+            conflicts = best_conflicts
+        elif load_count > 0:
+            state = "Busy"
+            conflicts = []
+        else:
+            state = "Unknown"
+            conflicts = []
+
+        score = (100 if state == "Available" else 0 if state == "Unknown" else -100) - load_count * 5
+        candidates.append(
+            {
+                "member": m,
+                "availabilityState": state,
+                "available": state == "Available",
+                "conflicts": conflicts,
+                "dayLoadCount": load_count,
+                "score": score,
+                "bestWindow": best_window,
+            }
+        )
+    candidates.sort(key=lambda c: c["score"], reverse=True)
+    return candidates
+
+
+def _evaluate_period(
+    members: List[Dict[str, Any]],
+    events: List[Dict[str, Any]],
+    personal_schedules: List[Dict[str, Any]],
+    dates: List[str],
+) -> List[Dict[str, Any]]:
+    """
+    Multi-day workload ranking (e.g. 'least workload this week').
+    Available = at least one conflict-free declared window across the period.
+    Unknown = no qualifying declared availability (never assumed free).
+    Ranked by availability state first, then score.
+    """
+    candidates = []
+    for m in members:
+        if m.get("role") == "Child":
+            continue
+        mid = m["id"]
+        load_count = 0
+        has_window = False
+        for d in dates:
+            load_count += sum(
+                1
+                for e in events
+                if (e.get("memberId") == mid or e.get("assignedToId") == mid)
+                and get_intervals_on_date(e, d, is_personal_schedule=False)
+            )
+            load_count += sum(
+                1
+                for s in personal_schedules
+                if s.get("memberId") == mid
+                and s.get("entryType", "busy") != "available"
+                and get_intervals_on_date(s, d, is_personal_schedule=True)
+            )
+            for s in personal_schedules:
+                if (
+                    s.get("memberId") == mid
+                    and s.get("entryType") == "available"
+                    and get_intervals_on_date(s, d, is_personal_schedule=True)
+                ):
+                    conf = detect_conflicts(
+                        events,
+                        mid,
+                        d,
+                        s["startTime"],
+                        s["endTime"],
+                        travel_buffer_mins=15,
+                        personal_schedules=personal_schedules,
+                        exclude_schedule_id=s.get("id"),
+                    )
+                    if not conf:
+                        has_window = True
+        state = "Available" if has_window else "Unknown"
+        score = (100 if state == "Available" else 0) - load_count * 5
+        candidates.append(
+            {
+                "member": m,
+                "availabilityState": state,
+                "available": state == "Available",
+                "conflicts": [],
+                "dayLoadCount": load_count,
+                "score": score,
+                "bestWindow": None,
+            }
+        )
+    candidates.sort(key=lambda c: c["score"], reverse=True)
+    return candidates
+
+
+def _clean_assignment_title(instruction: str, lower: str) -> str:
+    """Strip question/assignment scaffolding to derive a task title."""
+    title = instruction.strip().rstrip("?").strip()
+    patterns = [
+        r"^(who|what)\s+(should|can|could|would|will|do|does|is|are|has|have)\s+",
+        r"^(please\s+)?(assign|find|pick)\s+(someone|a\s+\w+|me)?\s*(to\s+)?",
+        r"^who\s+has\s+the\s+least\s+workload[\s\S]*$",
+    ]
+    for pat in patterns:
+        title = re.sub(pat, "", title, flags=re.IGNORECASE).strip()
+    title = re.sub(
+        r"\b(this|next)\s+(weekend|week|month|morning|evening|afternoon|night)\b.*$",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    ).strip()
+    title = re.sub(
+        r"\b(on|for|at)\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today|tonight)\b.*$",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    ).strip()
+    title = re.sub(r"\s+(this|next)\s+(weekend|week)\s*$", "", title, flags=re.IGNORECASE).strip()
+    if not title or len(title) < 3:
+        title = "Household responsibility"
+    return title[:1].upper() + title[1:]
+
+
+def _detect_beneficiary(lower: str, members: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    for m in members:
+        name = (m.get("name") or "").strip().lower()
+        if name and len(name) > 2 and name in lower:
+            return m
+    return None
+
+
+def _assignment_question(lower: str) -> bool:
+    return any(
+        k in lower
+        for k in (
+            "who should",
+            "who can",
+            "who could",
+            "who would",
+            "who is free",
+            "who's free",
+            "who is available",
+            "who's available",
+            "who has the least",
+            "least workload",
+            "workload",
+            "assign someone",
+            "find someone",
+            "someone to",
+            "please arrange",
+            "arrange grocery",
+            "arrange shopping",
+            "handle grocery",
+            "handle the groceries",
+            "who will handle",
+            "take care of",
+        )
+    )
+
+
+def _engine_for_spec(spec: Optional[Dict[str, Any]]) -> str:
+    if not spec:
+        return "deterministic-nlp-fallback"
+    return "google-gemini" if spec.get("_provider") == "gemini" else "amazon-bedrock"
+
+
+def _handle_assignment_request(
+    instruction: str,
+    lower: str,
+    members: List[Dict[str, Any]],
+    events: List[Dict[str, Any]],
+    personal_schedules: List[Dict[str, Any]],
+    reference_date: str,
+    spec: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Generic 'who should do X' assignment with multi-candidate recommendations."""
+    spec = spec or {}
+    target_date, date_label = _resolve_date_from_text(instruction, reference_date)
+    if spec.get("date") and _is_valid_iso_date(spec["date"]):
+        target_date = spec["date"]
+        date_label = target_date
+
+    period_mode = any(k in lower for k in ("this week", "next week", "workload", "least busy"))
+    time_matches = re.findall(r"(\d{1,2}(?::\d{2})?\s*(?:am|pm))", lower)
+    start_time: Optional[str] = spec.get("startTime")
+    end_time: Optional[str] = spec.get("endTime")
+    if not start_time and time_matches:
+        start_time = _parse_time_token(time_matches[-1])
+    if start_time and not end_time:
+        end_time = _to_hhmm(_to_minutes(start_time) + 45)
+
+    title = (spec.get("taskTitle") or "").strip() or _clean_assignment_title(instruction, lower)
+    beneficiary = None
+    if spec.get("beneficiaryId"):
+        beneficiary = next((m for m in members if m["id"] == spec["beneficiaryId"]), None)
+    if beneficiary is None:
+        beneficiary = _detect_beneficiary(lower, members)
+    # A mentioned member is the beneficiary (e.g. 'take Mom to her appointment'),
+    # unless the instruction is clearly about that member doing the task.
+    if beneficiary and any(k in lower for k in ("take ", "pick up", "drop off", "drive ")):
+        beneficiary_id = beneficiary["id"]
+    else:
+        beneficiary_id = None
+
+    if period_mode:
+        base = datetime.strptime(target_date, "%Y-%m-%d")
+        monday = base - timedelta(days=base.weekday())
+        dates = [_add_days_iso(monday.strftime("%Y-%m-%d"), i) for i in range(7)]
+        ranked = _evaluate_period(members, events, personal_schedules, dates)
+        window_label = f"week of {monday.strftime('%b %d')}"
+    elif start_time and end_time:
+        ranked = evaluate_member_availability(
+            members,
+            events,
+            target_date,
+            start_time,
+            end_time,
+            require_adult=True,
+            travel_buffer_mins=15,
+            personal_schedules=personal_schedules,
+        )
+        window_label = f"{date_label} at {_format_12h(start_time)}"
+    else:
+        ranked = _evaluate_day_level(members, events, personal_schedules, target_date)
+        window_label = date_label
+
+    recommendations = []
+    for c in ranked[:3]:
+        action = _assignment_action(
+            title,
+            c["member"]["id"],
+            target_date,
+            start_time if not period_mode else None,
+            end_time if not period_mode else None,
+            beneficiary_id=beneficiary_id,
+        )
+        if period_mode:
+            action.pop("startTime", None)
+            action.pop("endTime", None)
+        name = c["member"].get("name", "")
+        load_note = f" with {c['dayLoadCount']} existing commitment(s)" if c.get("dayLoadCount") else ""
+        if c["availabilityState"] == "Available":
+            why = f"{name} has confirmed availability{load_note}."
+        elif c["availabilityState"] == "Busy":
+            why = f"{name} has conflicting commitments{load_note}."
+        else:
+            why = f"{name}'s availability is unknown{load_note}; they must confirm before accepting."
+        recommendations.append(_build_recommendation(c, action, why))
+
+    best = next((c for c in ranked if c["available"]), None)
+    busy_names = [c["member"]["name"] for c in ranked if c["availabilityState"] == "Busy"]
+    unknown_names = [c["member"]["name"] for c in ranked if c["availabilityState"] == "Unknown"]
+
+    if best:
+        best_name = best["member"]["name"]
+        best_action = _assignment_action(
+            title,
+            best["member"]["id"],
+            target_date,
+            start_time if not period_mode else None,
+            end_time if not period_mode else None,
+            beneficiary_id=beneficiary_id,
+        )
+        if period_mode:
+            best_action.pop("startTime", None)
+            best_action.pop("endTime", None)
+        excluded = []
+        if busy_names:
+            excluded.append(f"{', '.join(busy_names)} has a conflict")
+        if unknown_names:
+            excluded.append(f"{', '.join(unknown_names)} has unknown availability")
+        status_note = f"; excluded: {'; '.join(excluded)}" if excluded else ""
+        prompt = (
+            f"Would you like to assign {best_name} to '{title}' ({window_label})? "
+            f"{best_name} has confirmed availability{status_note}."
+        )
+        reasoning = [
+            f"Evaluated all adult household members for '{title}' on {window_label} using declared schedules, calendar events and workload.",
+            f"{best_name} ranked highest with confirmed availability ({best['member'].get('role', 'Member')}).",
+            *(
+                [f"Excluded {', '.join(busy_names)} due to overlapping commitments."]
+                if busy_names
+                else []
+            ),
+            *(
+                [f"Did not assume availability for {', '.join(unknown_names)} — their status is Unknown."]
+                if unknown_names
+                else []
+            ),
+            "Confirmation required before any assignment is persisted.",
+        ]
+        if spec.get("explanation"):
+            reasoning.insert(0, f"AI interpretation: {spec['explanation']}")
+        return {
+            "engine": _engine_for_spec(spec),
+            "intent": "coordinate_assignment",
+            "requiresConfirmation": True,
+            "reply": prompt,
+            "confirmationPrompt": prompt,
+            "recommendedMemberId": best["member"]["id"],
+            "recommendedMemberName": best_name,
+            "reasoning": reasoning,
+            "recommendations": recommendations,
+            "proposedAction": best_action,
+        }
+
+    reply = (
+        f"I cannot confidently assign '{title}' for {window_label} because no eligible adult "
+        "has confirmed availability."
+    )
+    if busy_names:
+        reply += f" Busy: {', '.join(busy_names)}."
+    if unknown_names:
+        reply += f" Unknown availability: {', '.join(unknown_names)} — ask them to declare availability in My Schedule."
+    return {
+        "engine": _engine_for_spec(spec),
+        "intent": "availability_unknown",
+        "requiresConfirmation": False,
+        "reply": reply,
+        "reasoning": [
+            f"Checked declared availability, calendar events and workload for '{title}' on {window_label}.",
+            "Unknown availability is never treated as free.",
+        ],
+        "recommendations": recommendations,
+    }
+
+
+def _find_event_for_reschedule(
+    instruction: str,
+    events: List[Dict[str, Any]],
+    target_date: str,
+    event_title_hint: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve which event the user wants to reschedule."""
+    candidates = [e for e in events if e.get("date")]
+    if not candidates:
+        return None
+
+    def _score(ev: Dict[str, Any]) -> int:
+        title_words = {w for w in re.findall(r"[a-z]+", (ev.get("title") or "").lower()) if len(w) > 2}
+        instr_words = set(re.findall(r"[a-z]+", instruction.lower()))
+        score = len(title_words & instr_words)
+        if event_title_hint:
+            hint_words = {w for w in re.findall(r"[a-z]+", event_title_hint.lower()) if len(w) > 2}
+            score += len(title_words & hint_words) * 2
+        if ev.get("date") == target_date:
+            score += 1
+        return score
+
+    scored = sorted(candidates, key=_score, reverse=True)
+    if scored and _score(scored[0]) > 0:
+        return scored[0]
+    on_date = [e for e in candidates if e.get("date") == target_date]
+    if len(on_date) == 1:
+        return on_date[0]
+    upcoming = [e for e in candidates if e.get("date", "") >= target_date]
+    return upcoming[0] if len(upcoming) == 1 else None
+
+
+def _handle_reschedule_request(
+    instruction: str,
+    lower: str,
+    members: List[Dict[str, Any]],
+    events: List[Dict[str, Any]],
+    personal_schedules: List[Dict[str, Any]],
+    reference_date: str,
+    spec: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Find conflict-free alternative slots for an existing event. Never mutates."""
+    spec = spec or {}
+    target_date, date_label = _resolve_date_from_text(instruction, reference_date)
+    if spec.get("date") and _is_valid_iso_date(spec["date"]):
+        target_date = spec["date"]
+        date_label = target_date
+
+    event = _find_event_for_reschedule(
+        instruction, events, target_date, spec.get("eventTitle")
+    )
+    if event is None:
+        return {
+            "engine": "deterministic-nlp-fallback",
+            "intent": "reschedule_options",
+            "requiresConfirmation": False,
+            "reply": "I couldn't tell which event you want to reschedule. Please mention the event name or date.",
+            "reasoning": [
+                "No calendar event matched the reschedule request unambiguously.",
+                "GharWise will not guess which commitment to move.",
+            ],
+            "recommendations": [],
+        }
+
+    try:
+        ev_start = _to_minutes(event["startTime"])
+        ev_end = _to_minutes(event["endTime"])
+    except Exception:
+        ev_start, ev_end = 0, 0
+    duration = ev_end - ev_start if ev_end > ev_start else 60
+    if duration <= 0 or duration > 12 * 60:
+        duration = 60
+
+    involved_ids = {
+        mid for mid in (event.get("memberId"), event.get("assignedToId")) if mid
+    }
+    involved_members = [m for m in members if m["id"] in involved_ids]
+    if not involved_members and members:
+        involved_members = [members[0]]
+
+    all_free_required = "everyone" in lower and ("free" in lower or "available" in lower)
+    count = spec.get("count")
+    if not count:
+        m = re.search(r"\b(\d|one|two|three|four|five)\b", lower)
+        word_map = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5}
+        count = word_map.get(m.group(1), 3) if m else 3
+    count = max(1, min(5, int(count)))
+
+    recommendations = []
+    day_start, day_end = 8 * 60, 20 * 60
+    for slot_start in range(day_start, day_end - duration + 1, 30):
+        slot_end = slot_start + duration
+        if target_date == event.get("date") and slot_start == ev_start:
+            continue  # skip the event's current slot
+        slot_hhmm = _to_hhmm(slot_start)
+        slot_end_hhmm = _to_hhmm(slot_end)
+
+        member_states = []
+        slot_conflicts = []
+        for m in involved_members:
+            mid = m["id"]
+            conf = detect_conflicts(
+                events,
+                mid,
+                target_date,
+                slot_hhmm,
+                slot_end_hhmm,
+                travel_buffer_mins=15,
+                personal_schedules=personal_schedules,
+                exclude_event_id=event["id"],
+            )
+            declared = has_declared_availability(
+                personal_schedules, mid, target_date, slot_hhmm, slot_end_hhmm
+            )
+            state = "Busy" if conf else ("Available" if declared else "Unknown")
+            member_states.append((m, state))
+            slot_conflicts.extend(conf)
+
+        if any(st == "Busy" for _, st in member_states):
+            continue
+        if all_free_required and not all(st == "Available" for _, st in member_states):
+            continue
+
+        all_available = all(st == "Available" for _, st in member_states)
+        unknown_count = sum(1 for _, st in member_states if st == "Unknown")
+        primary = involved_members[0]
+        state_label = "Available" if all_available else "Unknown"
+        if all_free_required or all_available:
+            why = f"All {len(involved_members)} involved member(s) have confirmed availability for this slot."
+        else:
+            why = (
+                f"No conflicts for involved members, but {unknown_count} member(s) "
+                "have not declared availability — confirm with them first."
+            )
+        action = {
+            "type": "reschedule_event",
+            "eventId": event["id"],
+            "title": event.get("title", "Event"),
+            "memberId": event.get("memberId"),
+            "assignedToId": event.get("assignedToId"),
+            "date": target_date,
+            "startTime": slot_hhmm,
+            "endTime": slot_end_hhmm,
+        }
+        candidate = {
+            "member": primary,
+            "availabilityState": state_label,
+            "available": all_available,
+            "conflicts": [],
+            "dayLoadCount": 0,
+            "score": (100 if all_available else 0) - unknown_count * 10,
+        }
+        recommendations.append(_build_recommendation(candidate, action, why))
+
+    recommendations.sort(
+        key=lambda r: (0 if r["availabilityState"] == "Available" else 1, r["action"]["startTime"])
+    )
+    # Prefer independent options. The 30-minute scan naturally produces many
+    # overlapping windows, so choose a diverse set first and only backfill with
+    # overlapping options when the requested count cannot otherwise be met.
+    diverse: List[Dict[str, Any]] = []
+    deferred: List[Dict[str, Any]] = []
+    for candidate in recommendations:
+        start = _to_minutes(candidate["action"]["startTime"])
+        end = _to_minutes(candidate["action"]["endTime"])
+        if any(
+            start < _to_minutes(chosen["action"]["endTime"])
+            and _to_minutes(chosen["action"]["startTime"]) < end
+            for chosen in diverse
+        ):
+            deferred.append(candidate)
+        else:
+            diverse.append(candidate)
+    recommendations = (diverse + deferred)[:count]
+
+    ev_title = event.get("title", "the event")
+    if not recommendations:
+        return {
+            "engine": "deterministic-nlp-fallback",
+            "intent": "reschedule_options",
+            "requiresConfirmation": False,
+            "reply": (
+                f"I couldn't find a conflict-free alternative for '{ev_title}' on {date_label} "
+                + ("where everyone is free. " if all_free_required else ". ")
+                + "Try a different day or declare availability in My Schedule."
+            ),
+            "reasoning": [
+                f"Scanned 08:00-20:00 in 30-minute steps for '{ev_title}' on {target_date}.",
+                "Every candidate slot had at least one conflicting commitment"
+                + (" or unconfirmed availability (everyone-free was required)." if all_free_required else "."),
+            ],
+            "recommendations": [],
+        }
+
+    top = recommendations[0]
+    slot_list = ", ".join(
+        f"{_format_12h(r['action']['startTime'])}-{_format_12h(r['action']['endTime'])}"
+        for r in recommendations[:3]
+    )
+    prompt = (
+        f"Found {len(recommendations)} alternative slot(s) for '{ev_title}' on {date_label}: {slot_list}. "
+        f"Best option: {_format_12h(top['action']['startTime'])}. Nothing has been changed yet."
+    )
+    reasoning = [
+        f"Identified event '{ev_title}' ({event.get('date')} {_format_12h(event.get('startTime', '00:00'))}-{_format_12h(event.get('endTime', '00:00'))}).",
+        f"Evaluated 30-minute candidate slots on {target_date} against calendar events and declared personal schedules for {len(involved_members)} involved member(s).",
+        "Slots with any conflict were rejected; Unknown availability is flagged, never assumed free.",
+        "Confirmation required before the event is actually rescheduled.",
+    ]
+    if all_free_required:
+        reasoning.append("Restricted to slots where every involved member has explicitly declared availability.")
+    if spec.get("explanation"):
+        reasoning.insert(0, f"AI interpretation: {spec['explanation']}")
+    primary_name = members_by_name(members, event.get("memberId") or "")
+    return {
+        "engine": _engine_for_spec(spec),
+        "intent": "reschedule_options",
+        "requiresConfirmation": True,
+        "reply": prompt,
+        "confirmationPrompt": prompt,
+        "recommendedMemberId": event.get("memberId") or (involved_members[0]["id"] if involved_members else None),
+        "recommendedMemberName": primary_name or event.get("title"),
+        "reasoning": reasoning,
+        "recommendations": recommendations,
+        "proposedAction": top["action"],
+    }
+
+
+def members_by_name(members: List[Dict[str, Any]], member_id: str) -> Optional[str]:
+    for m in members:
+        if m.get("id") == member_id:
+            return m.get("name")
+    return None
+
+
+def _handle_create_event_spec(
+    spec: Dict[str, Any],
+    members: List[Dict[str, Any]],
+    events: List[Dict[str, Any]],
+    personal_schedules: List[Dict[str, Any]],
+    reference_date: str,
+) -> Optional[Dict[str, Any]]:
+    """Build a deterministic create_event response from a validated Bedrock spec."""
+    member_id = spec.get("memberId")
+    if not member_id:
+        return None
+    member = next((m for m in members if m["id"] == member_id), None)
+    if member is None:
+        return None
+    target_date = spec.get("date") or reference_date
+    start_time = spec.get("startTime") or "17:30"
+    end_time = spec.get("endTime") or _to_hhmm(_to_minutes(start_time) + 60)
+    title = (spec.get("taskTitle") or spec.get("eventTitle") or "Family Event").strip()[:140]
+    conflicts = detect_conflicts(
+        events,
+        member_id,
+        target_date,
+        start_time,
+        end_time,
+        personal_schedules=personal_schedules,
+    )
+    reasoning = [
+        f"Extracted event '{title}' for {member.get('name')} on {target_date} at {_format_12h(start_time)}.",
+        "No conflicts detected." if not conflicts else conflicts[0]["reason"],
+        "Confirmation required before creating the calendar event.",
+    ]
+    if spec.get("explanation"):
+        reasoning.insert(0, f"AI interpretation: {spec['explanation']}")
+    return {
+        "engine": "google-gemini" if spec.get("_provider") == "gemini" else "amazon-bedrock",
+        "intent": "schedule_event",
+        "requiresConfirmation": True,
+        "reply": f"I extracted '{title}' for {member.get('name')} on {target_date} at {_format_12h(start_time)}.",
+        "confirmationPrompt": f"Would you like me to add '{title}' on {target_date} at {_format_12h(start_time)}?",
+        "reasoning": reasoning,
+        "conflictsDetected": conflicts,
+        "proposedAction": {
+            "type": "create_event",
+            "title": title,
+            "memberId": member_id,
+            "date": target_date,
+            "startTime": start_time,
+            "endTime": end_time,
+            "recurrence": "none",
+            "category": "Family",
+        },
+    }
+
+
+def scan_household_for_suggestions(
+    members: List[Dict[str, Any]],
+    events: List[Dict[str, Any]],
+    tasks: List[Dict[str, Any]],
+    personal_schedules: List[Dict[str, Any]],
+    existing_suggestions: List[Dict[str, Any]],
+    reference_date: str,
+    household_id: str = "",
+    horizon_days: int = 14,
+    max_results: int = 10,
+) -> List[Dict[str, Any]]:
+    """
+    Proactively detect actionable coordination gaps from real household data.
+    Idempotent via dedupeKey; never executes changes; expects viewer-filtered
+    events/schedules so private commitments are not leaked into suggestions.
+    """
+    horizon_end = _add_days_iso(reference_date, horizon_days)
+    soon_end = _add_days_iso(reference_date, 3)
+    existing_keys = {
+        s.get("dedupeKey") for s in (existing_suggestions or []) if s.get("dedupeKey")
+    }
+    member_by_id = {m["id"]: m for m in members}
+    suggestions: List[Dict[str, Any]] = []
+    seen: set = set()
+
+    def _emit(kind: str, dedupe: str, **fields: Any) -> None:
+        if len(suggestions) >= max_results:
+            return
+        if dedupe in existing_keys or dedupe in seen:
+            return
+        seen.add(dedupe)
+        priority = fields.pop("priority", "Medium")
+        member_id = fields.get("recommendedMemberId") or ""
+        member_name = member_by_id.get(member_id, {}).get("name", "a household member")
+        suggestions.append(
+            {
+                "id": f"sug-{uuid.uuid4().hex[:8]}",
+                "householdId": household_id or fields.pop("householdId", ""),
+                "title": fields.pop("title"),
+                "summary": fields.pop("summary"),
+                "recommendedMemberId": member_id,
+                "recommendedMemberName": member_name,
+                "relatedEventId": fields.pop("relatedEventId", None),
+                "relatedTaskId": fields.pop("relatedTaskId", None),
+                "date": fields.get("date") or reference_date,
+                "startTime": fields.get("startTime") or "09:00",
+                "endTime": fields.get("endTime") or "10:00",
+                "status": "pending",
+                "reasoning": fields.pop("reasoning"),
+                "createdAt": datetime.now().isoformat(timespec="seconds"),
+                "kind": kind,
+                "dedupeKey": dedupe,
+                "priority": priority,
+                "proposedAction": fields.pop("proposedAction", None),
+            }
+        )
+
+    def _best_available_for(date_str: str, start: str, end: str, exclude_ids: set) -> Optional[Dict[str, Any]]:
+        ranked = evaluate_member_availability(
+            members,
+            events,
+            date_str,
+            start,
+            end,
+            require_adult=True,
+            travel_buffer_mins=15,
+            personal_schedules=personal_schedules,
+        )
+        for c in ranked:
+            if c["available"] and c["member"]["id"] not in exclude_ids:
+                return c["member"]
+        return None
+
+    def _best_available_day(date_str: str, exclude_ids: set) -> Optional[Dict[str, Any]]:
+        for c in _evaluate_day_level(members, events, personal_schedules, date_str):
+            if c["available"] and c["member"]["id"] not in exclude_ids:
+                return c["member"]
+        return None
+
+    # A. Upcoming events needing a driver or assignee within the horizon
+    for ev in events:
+        d = ev.get("date") or ""
+        if not (_is_valid_iso_date(d) and reference_date <= d <= horizon_end):
+            continue
+        needs_driver = ev.get("status") == "Needs Driver"
+        unassigned = not ev.get("assignedToId")
+        if not (needs_driver or unassigned):
+            continue
+        involved = {ev.get("memberId"), ev.get("assignedToId")} - {None, ""}
+        best = _best_available_for(d, ev.get("startTime", "09:00"), ev.get("endTime", "10:00"), involved)
+        if best is None:
+            continue  # not actionable until someone declares availability
+        ev_title = ev.get("title", "Household event")
+        _emit(
+            "event_assignee",
+            f"event_assignee:{ev['id']}",
+            householdId=ev.get("householdId", ""),
+            title=f"Assign someone for '{ev_title}'",
+            summary=(
+                f"'{ev_title}' on {d} has no confirmed assignee"
+                + (" and is marked 'Needs Driver'." if needs_driver else ".")
+            ),
+            recommendedMemberId=best["id"],
+            relatedEventId=ev["id"],
+            date=d,
+            startTime=ev.get("startTime", "09:00"),
+            endTime=ev.get("endTime", "10:00"),
+            priority="High" if d <= soon_end else "Medium",
+            reasoning=[
+                f"Event '{ev_title}' on {d} requires an assigned member"
+                + (" (status: Needs Driver)." if needs_driver else "."),
+                f"{best.get('name')} is the highest-ranked adult with confirmed availability and zero conflicts for that slot.",
+                "Confirmation required before the assignment is saved.",
+            ],
+            proposedAction={
+                "type": "assign_responsibility",
+                "title": f"Cover '{ev_title}'",
+                "assignedToId": best["id"],
+                "date": d,
+                "startTime": ev.get("startTime"),
+                "endTime": ev.get("endTime"),
+                "priority": "High",
+            },
+        )
+
+    # B. Unassigned tasks approaching deadlines (next 7 days)
+    unassigned_deadline = _add_days_iso(reference_date, 7)
+    for t in tasks:
+        if t.get("status") == "Completed":
+            continue
+        if t.get("assignedToId"):
+            continue
+        due = t.get("dueDate") or ""
+        if not (_is_valid_iso_date(due) and reference_date <= due <= unassigned_deadline):
+            continue
+        best = _best_available_day(due, set())
+        if best is None:
+            continue
+        _emit(
+            "task_unassigned",
+            f"task_unassigned:{t['id']}",
+            householdId=t.get("householdId", ""),
+            title=f"Assign '{t.get('title', 'task')}'",
+            summary=f"Task '{t.get('title')}' is due {due} with no assignee.",
+            recommendedMemberId=best["id"],
+            relatedTaskId=t["id"],
+            date=due,
+            priority="High" if due <= soon_end else "Medium",
+            reasoning=[
+                f"Task '{t.get('title')}' is unassigned and due on {due}.",
+                f"{best.get('name')} ranked highest for availability on that date.",
+                "Confirmation required before the task is assigned.",
+            ],
+            proposedAction={
+                "type": "create_task",
+                "title": t.get("title", "Task"),
+                "assignedToId": best["id"],
+                "dueDate": due,
+                "priority": t.get("priority", "Medium"),
+                "category": t.get("category", "Household"),
+            },
+        )
+
+    # C. Overdue pending tasks -> suggest reassignment/follow-up
+    for t in tasks:
+        if t.get("status") == "Completed":
+            continue
+        due = t.get("dueDate") or ""
+        if not (_is_valid_iso_date(due) and due < reference_date):
+            continue
+        best = _best_available_day(reference_date, set())
+        if best is None:
+            continue
+        _emit(
+            "task_overdue",
+            f"task_overdue:{t['id']}",
+            householdId=t.get("householdId", ""),
+            title=f"Follow up on overdue '{t.get('title', 'task')}'",
+            summary=f"Task '{t.get('title')}' was due {due} and is still pending.",
+            recommendedMemberId=best["id"],
+            relatedTaskId=t["id"],
+            date=reference_date,
+            priority="High",
+            reasoning=[
+                f"Task '{t.get('title')}' is overdue (due {due}).",
+                f"{best.get('name')} is available today to take it over or confirm completion.",
+                "Confirmation required before reassignment.",
+            ],
+            proposedAction={
+                "type": "assign_responsibility",
+                "title": f"Complete '{t.get('title', 'task')}'",
+                "assignedToId": best["id"],
+                "date": reference_date,
+                "priority": "High",
+            },
+        )
+
+    # D. Scheduling conflicts on upcoming events
+    for ev in events:
+        d = ev.get("date") or ""
+        if not (_is_valid_iso_date(d) and reference_date <= d <= horizon_end):
+            continue
+        for mid in {ev.get("memberId"), ev.get("assignedToId")} - {None, ""}:
+            conf = detect_conflicts(
+                events,
+                mid,
+                d,
+                ev.get("startTime", "09:00"),
+                ev.get("endTime", "10:00"),
+                travel_buffer_mins=15,
+                personal_schedules=personal_schedules,
+                exclude_event_id=ev["id"],
+            )
+            if not conf:
+                continue
+            m = member_by_id.get(mid, {})
+            _emit(
+                "schedule_conflict",
+                f"conflict:{ev['id']}:{mid}",
+                householdId=ev.get("householdId", ""),
+                title=f"Resolve conflict for '{ev.get('title', 'event')}'",
+                summary=(
+                    f"{m.get('name', 'A member')} has overlapping commitments around "
+                    f"'{ev.get('title')}' on {d}."
+                ),
+                recommendedMemberId=mid,
+                relatedEventId=ev["id"],
+                date=d,
+                startTime=ev.get("startTime", "09:00"),
+                endTime=ev.get("endTime", "10:00"),
+                priority="High" if d <= soon_end else "Medium",
+                reasoning=[
+                    f"'{ev.get('title')}' on {d} overlaps with: " + "; ".join(c.get("reason", "conflict") for c in conf[:2]),
+                    "Review the event or find an alternative slot before it causes a missed commitment.",
+                    "Confirmation required before rescheduling.",
+                ],
+                proposedAction={
+                    "type": "reschedule_event",
+                    "eventId": ev["id"],
+                    "title": ev.get("title", "Event"),
+                    "memberId": ev.get("memberId"),
+                    "assignedToId": ev.get("assignedToId"),
+                    "date": d,
+                    "startTime": ev.get("startTime"),
+                    "endTime": ev.get("endTime"),
+                },
+            )
+
+    return suggestions
 
 
 def coordinate_natural_language(
@@ -829,7 +2121,12 @@ def coordinate_natural_language(
     personal_schedules: List[Dict[str, Any]] = household_state.get("personalSchedules", [])
     bills: List[Dict[str, Any]] = household_state.get("bills", [])
 
-    bedrock_result = _call_bedrock_if_configured(
+    lower = instruction.lower()
+    target_date, date_label = _resolve_date_from_text(instruction, reference_date)
+    is_assignment_q = _assignment_question(lower)
+
+    # LLM NLU extracts intent only; deterministic logic evaluates and proposes.
+    llm_spec = _call_llm_if_configured(
         instruction,
         {
             "referenceDate": reference_date,
@@ -837,7 +2134,15 @@ def coordinate_natural_language(
                 {"id": m["id"], "name": m["name"], "role": m["role"]} for m in members
             ],
             "eventsOnDate": [
-                e for e in events if get_intervals_on_date(e, reference_date, is_personal_schedule=False)
+                {
+                    "id": e.get("id"),
+                    "title": e.get("title"),
+                    "date": e.get("date"),
+                    "startTime": e.get("startTime"),
+                    "endTime": e.get("endTime"),
+                }
+                for e in events
+                if get_intervals_on_date(e, reference_date, is_personal_schedule=False)
             ],
             "personalSchedulesSummary": [
                 {
@@ -857,15 +2162,41 @@ def coordinate_natural_language(
             ],
         },
         config,
+        members,
+        events,
+        reference_date,
     )
-    if bedrock_result:
-        return bedrock_result
-
-    lower = instruction.lower()
-    target_date, date_label = _resolve_date_from_text(instruction, reference_date)
+    if llm_spec:
+        spec_intent = llm_spec.get("intent")
+        # Keep household errands and shopping responsibilities on the task path
+        # even if an LLM labels them as calendar events.
+        if spec_intent == "create_event" and (
+            _assignment_question(lower)
+            or any(token in lower for token in ("grocery shopping", "groceries", "shopping", "errand", "chore", "handle the"))
+        ):
+            llm_spec = {**llm_spec, "intent": "assign_task"}
+            spec_intent = "assign_task"
+        if spec_intent == "assign_task":
+            return _handle_assignment_request(
+                instruction, lower, members, events, personal_schedules, reference_date, llm_spec
+            )
+        if spec_intent == "reschedule_event":
+            return _handle_reschedule_request(
+                instruction, lower, members, events, personal_schedules, reference_date, llm_spec
+            )
+        if spec_intent == "create_event":
+            created = _handle_create_event_spec(
+                llm_spec, members, events, personal_schedules, reference_date
+            )
+            if created is not None:
+                return created
+        # bill_lookup / schedule_summary / general_question / invalid specs
+        # fall through to deterministic handling below.
 
     # 1. Bill query detection
-    if "bill" in lower or "electricity" in lower or "due" in lower:
+    if not is_assignment_q and (
+        "bill" in lower or "electricity" in lower or "due" in lower
+    ):
         matching = [
             b for b in bills if any(k in b["title"].lower() or k in b["category"].lower() for k in ["electricity", "water", "internet", "gas", "bill"])
         ]
@@ -895,7 +2226,7 @@ def coordinate_natural_language(
             }
 
     # 2. Festive / gathering planning detection
-    if any(w in lower for w in ["diwali", "lohri", "christmas", "eid", "party", "gathering", "guests"]):
+    if not is_assignment_q and any(w in lower for w in ["diwali", "lohri", "christmas", "eid", "party", "gathering", "guests"]):
         guest_match = re.search(r"(\d+)\s*guests?", lower)
         guests = int(guest_match.group(1)) if guest_match else 15
         festival = "Diwali" if "diwali" in lower else "Lohri" if "lohri" in lower else "Christmas" if "christmas" in lower else "Eid" if "eid" in lower else "Family Gathering"
@@ -1006,6 +2337,34 @@ def coordinate_natural_language(
                 "category": "Class" if "class" in lower or "swimming" in lower else "Family",
             },
         }
+
+    # 3b. Reschedule requests ("find another time", "move this event", "alternative slots")
+    if any(
+        k in lower
+        for k in (
+            "another time",
+            "reschedule",
+            "move this",
+            "move the",
+            "different time",
+            "alternative slot",
+            "alternative time",
+            "find another",
+            "find a time for",
+            "when everyone is free",
+            "everyone is free",
+            "everyone free",
+        )
+    ):
+        return _handle_reschedule_request(
+            instruction, lower, members, events, personal_schedules, reference_date
+        )
+
+    # 3c. Generic task assignment / workload questions
+    if is_assignment_q:
+        return _handle_assignment_request(
+            instruction, lower, members, events, personal_schedules, reference_date
+        )
 
     # 4. Weekend summary ("What does everyone have planned this weekend?")
     if "weekend" in lower or "planned" in lower:

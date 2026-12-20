@@ -19,12 +19,16 @@ export const FamilyPage: React.FC = () => {
     updateMemberRole,
     updateMemberVisibility,
     can,
+    isApiMode,
+    regenerateHouseholdInvite,
   } = useGharWise();
 
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<HouseholdRole>('Member');
   const [copied, setCopied] = useState(false);
+  const [inviteError, setInviteError] = useState('');
+  const [regenerating, setRegenerating] = useState(false);
 
   const today = getTodayISO();
   const now = new Date();
@@ -35,6 +39,21 @@ export const FamilyPage: React.FC = () => {
     navigator.clipboard?.writeText(link).catch(() => {});
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
+  };
+
+  const copyInviteCode = () => {
+    navigator.clipboard?.writeText(currentHousehold.inviteCode).catch(() => {});
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const regenerateInvite = async () => {
+    if (!window.confirm('Regenerate this invitation code? The previous code will stop working.')) return;
+    setInviteError('');
+    setRegenerating(true);
+    const result = await regenerateHouseholdInvite();
+    if (!result.ok) setInviteError(result.error || 'Could not regenerate the invitation code.');
+    setRegenerating(false);
   };
 
   const handleInvite = (e: React.FormEvent) => {
@@ -181,6 +200,18 @@ export const FamilyPage: React.FC = () => {
 
         {/* Invite & Permissions Matrix */}
         <div className="lg:col-span-4 space-y-6">
+          <section className="rounded-3xl bg-white border border-[#EAE3D2] shadow-card p-5 space-y-3">
+            <div className="flex items-center gap-2"><ShieldCheck className="h-5 w-5 text-[#236B45]" /><h3 className="text-base font-bold text-[#1E2B24]">Household Information</h3></div>
+            <div className="rounded-xl bg-[#FAF7EF] p-3"><span className="block text-[10px] font-bold uppercase text-[#6A7970]">Household name</span><strong className="text-sm text-[#1E2B24]">{currentHousehold.name}</strong></div>
+            <div className="rounded-xl bg-[#FAF7EF] p-3"><span className="block text-[10px] font-bold uppercase text-[#6A7970]">Household ID</span><code className="break-all text-xs font-mono font-bold text-[#236B45]">{currentHousehold.id}</code></div>
+            <div className="rounded-xl bg-[#FAF7EF] p-3"><span className="block text-[10px] font-bold uppercase text-[#6A7970]">Invitation code</span><code className="font-mono font-bold text-[#236B45]">{currentHousehold.inviteCode}</code></div>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" onClick={copyInviteCode} className="inline-flex items-center gap-1 rounded-lg px-3 py-2 bg-[#E6F2EA] text-[#236B45] text-xs font-bold"><Copy className="h-3 w-3" />{copied ? 'Copied code' : 'Copy code'}</button>
+              {can('manage_household') && <button type="button" disabled={regenerating} onClick={() => void regenerateInvite()} className="rounded-lg border border-[#DDD5C2] px-3 py-2 text-xs font-bold text-[#46554B] disabled:opacity-50">{regenerating ? 'Regenerating…' : 'Regenerate code'}</button>}
+            </div>
+            {can('manage_household') ? <p className="text-[11px] text-[#6A7970]">Only household Admins can regenerate invitations. The previous code will be revoked.</p> : <p className="text-[11px] text-[#6A7970]">Only household Admins can manage invitations.</p>}
+            {inviteError && <p role="alert" className="text-xs text-[#B2432F]">{inviteError}</p>}
+          </section>
           <form
             onSubmit={handleInvite}
             className="rounded-3xl bg-white border border-[#EAE3D2] shadow-card p-5 space-y-3.5"
@@ -193,6 +224,17 @@ export const FamilyPage: React.FC = () => {
               <p className="text-xs text-[#6A7970] bg-[#FAF7EF] p-3 rounded-xl">
                 Switch to an Admin or Parent profile to invite new family members.
               </p>
+            ) : isApiMode ? (
+              <div className="space-y-3 text-xs text-[#5E6E64]">
+                <p>Share this household code with the person joining. They must sign in with their own Cognito account and enter the code. New AWS members join as Member; an Admin can then assign a role.</p>
+                <div className="flex items-center justify-between gap-3 rounded-xl bg-[#FAF7EF] border border-[#EFE9D8] p-3">
+                  <code className="font-mono font-bold text-[#236B45]">{currentHousehold.inviteCode}</code>
+                  <button type="button" onClick={copyInvite} className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 bg-[#E6F2EA] text-[#236B45] font-bold">
+                    <Copy className="h-3 w-3" /> {copied ? 'Copied' : 'Copy invite link'}
+                  </button>
+                </div>
+                <p className="text-[11px]">GharWise does not send invitation emails. The code is the household join authorization.</p>
+              </div>
             ) : (
               <>
                 <input

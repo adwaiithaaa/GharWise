@@ -26,6 +26,7 @@ import { SettingsPage } from './components/settings/SettingsPage';
 import { ToastContainer } from './components/common/Toast';
 import { Modal } from './components/common/Modal';
 import { GharWiseLogo } from './components/common/Illustrations';
+import { previewHouseholdInviteApi } from './services/api';
 import { HouseholdRole, NavSection } from './types';
 
 const NAV_TO_PATH: Record<NavSection, string> = {
@@ -102,15 +103,39 @@ const PublicSignInRoute: React.FC = () => {
 const CreateOrJoinHouseholdForm: React.FC<{
   onSuccess: () => void;
 }> = ({ onSuccess }) => {
-  const { createHousehold, joinHouseholdByCode, authUser } = useGharWise();
-  const [mode, setMode] = useState<'create' | 'join'>('create');
+  const { createHousehold, joinHouseholdByCode, authUser, isApiMode, households } = useGharWise();
+  const inviteFromLink = new URLSearchParams(window.location.search).get('invite') || '';
+  const [mode, setMode] = useState<'choose' | 'create' | 'join'>(inviteFromLink ? 'join' : 'choose');
   const [hhName, setHhName] = useState('');
   const [founderName, setFounderName] = useState(authUser?.name || '');
-  const [code, setCode] = useState('');
+  const [code, setCode] = useState(inviteFromLink);
   const [joinName, setJoinName] = useState(authUser?.name || '');
   const [role, setRole] = useState<HouseholdRole>('Member');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [preview, setPreview] = useState<{ householdName: string; householdId: string } | null>(null);
+  const [checkingCode, setCheckingCode] = useState(false);
+
+  const previewCode = async () => {
+    if (!code.trim()) return;
+    setError('');
+    setCheckingCode(true);
+    try {
+      const result = isApiMode
+        ? await previewHouseholdInviteApi(code.trim().toUpperCase())
+        : (() => {
+            const household = households.find((item) => item.inviteCode.toUpperCase() === code.trim().toUpperCase());
+            if (!household) throw new Error('This invitation code is invalid.');
+            return { householdName: household.name, householdId: household.id };
+          })();
+      setPreview(result);
+    } catch (err) {
+      setPreview(null);
+      setError(err instanceof Error ? err.message : 'This invitation code is invalid, expired, or revoked.');
+    } finally {
+      setCheckingCode(false);
+    }
+  };
 
   const submitCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -135,8 +160,8 @@ const CreateOrJoinHouseholdForm: React.FC<{
 
   const submitJoin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!code.trim()) {
-      setError('Invitation code is required.');
+    if (!preview) {
+      setError('Check the invitation code and confirm the household before joining.');
       return;
     }
     setError('');
@@ -161,7 +186,12 @@ const CreateOrJoinHouseholdForm: React.FC<{
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#F3EDE0]">
+      {mode === 'choose' ? <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <button type="button" onClick={() => setMode('create')} className="rounded-2xl border border-[#DDD5C2] bg-white p-4 text-left hover:border-[#236B45]"><span className="block text-sm font-bold text-[#236B45]">Create a new household</span><span className="mt-1 block text-xs text-[#5E6E64]">Start a household and become its first Admin.</span></button>
+        <button type="button" onClick={() => setMode('join')} className="rounded-2xl border border-[#DDD5C2] bg-white p-4 text-left hover:border-[#236B45]"><span className="block text-sm font-bold text-[#236B45]">Join an existing household</span><span className="mt-1 block text-xs text-[#5E6E64]">Use an invitation code from a household Admin.</span></button>
+      </div> : <button type="button" onClick={() => { setMode('choose'); setError(''); }} className="text-xs font-bold text-[#236B45]">← Choose a different option</button>}
+
+      {mode !== 'choose' && <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#F3EDE0]">
         <button
           type="button"
           onClick={() => {
@@ -186,7 +216,7 @@ const CreateOrJoinHouseholdForm: React.FC<{
         >
           Join with Code
         </button>
-      </div>
+      </div>}
 
       {error && (
         <p className="text-xs font-semibold text-[#B2432F] bg-[#FCEBE7] px-3 py-2 rounded-xl">
@@ -218,15 +248,17 @@ const CreateOrJoinHouseholdForm: React.FC<{
             {submitting ? 'Creating...' : 'Create Workspace'}
           </button>
         </form>
-      ) : (
+      ) : mode === 'join' ? (
         <form onSubmit={submitJoin} className="space-y-3">
           <input
             type="text"
             placeholder="Invite Code (e.g. PATEL-8842)"
             value={code}
-            onChange={(e) => setCode(e.target.value)}
+            onChange={(e) => { setCode(e.target.value); setPreview(null); }}
             className="w-full px-3.5 py-2 rounded-xl border border-[#DDD5C2] text-sm font-mono uppercase"
           />
+          <button type="button" onClick={() => void previewCode()} disabled={checkingCode || !code.trim()} className="w-full py-2 rounded-xl border border-[#236B45] text-[#236B45] text-xs font-bold disabled:opacity-50">{checkingCode ? 'Checking code…' : 'Preview household'}</button>
+          {preview && <div className="rounded-xl border border-[#B9D8C3] bg-[#EAF5ED] p-3 text-sm"><p className="text-xs text-[#5E6E64]">You are about to join:</p><p className="font-bold text-[#236B45]">{preview.householdName}</p><p className="text-[11px] text-[#5E6E64]">You will join as a Member. Confirm by selecting “Join {preview.householdName}”.</p></div>}
           <input
             type="text"
             placeholder="Your Name"
@@ -234,24 +266,28 @@ const CreateOrJoinHouseholdForm: React.FC<{
             onChange={(e) => setJoinName(e.target.value)}
             className="w-full px-3.5 py-2 rounded-xl border border-[#DDD5C2] text-sm"
           />
-          <select
-            value={role}
-            onChange={(e) => setRole(e.target.value as HouseholdRole)}
-            className="w-full px-3 py-2 rounded-xl border border-[#DDD5C2] text-sm"
-          >
-            <option value="Parent">Parent</option>
-            <option value="Member">Member</option>
-            <option value="Child">Child</option>
-          </select>
+          {isApiMode ? (
+            <p className="text-xs text-[#5E6E64] rounded-xl bg-[#FAF7EF] p-3">AWS household joins start as Member. An Admin can assign a different role after you join.</p>
+          ) : (
+            <select
+              value={role}
+              onChange={(e) => setRole(e.target.value as HouseholdRole)}
+              className="w-full px-3 py-2 rounded-xl border border-[#DDD5C2] text-sm"
+            >
+              <option value="Parent">Parent</option>
+              <option value="Member">Member</option>
+              <option value="Child">Child</option>
+            </select>
+          )}
           <button
             type="submit"
-            disabled={submitting}
+            disabled={submitting || !preview}
             className="w-full py-2.5 rounded-xl bg-[#236B45] text-white text-xs font-bold disabled:opacity-50"
           >
-            {submitting ? 'Joining...' : 'Join Household'}
+            {submitting ? 'Joining...' : preview ? `Join ${preview.householdName}` : 'Confirm household to join'}
           </button>
         </form>
-      )}
+      ) : null}
     </div>
   );
 };

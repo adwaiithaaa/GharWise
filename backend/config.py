@@ -40,6 +40,8 @@ class AppConfig:
     bedrock_enabled: bool = False
     cognito_app_client_id: str = ""
     cors_allowed_origins: str = ""
+    llm_provider: str = "gemini"
+    llm_model: str = "gemini-3.5-flash-lite"
 
     @property
     def is_aws_enabled(self) -> bool:
@@ -85,6 +87,8 @@ def load_config() -> AppConfig:
         s3_bucket=os.getenv("S3_DOCUMENTS_BUCKET", ""),
         bedrock_model_id=os.getenv("BEDROCK_MODEL_ID", ""),
         bedrock_enabled=os.getenv("BEDROCK_ENABLED", "").lower() == "true",
+        llm_provider=os.getenv("LLM_PROVIDER", "gemini").strip().lower() or "gemini",
+        llm_model=os.getenv("LLM_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
         cognito_user_pool_id=os.getenv("COGNITO_USER_POOL_ID", ""),
         cognito_app_client_id=os.getenv("COGNITO_APP_CLIENT_ID", ""),
         eventbridge_bus=os.getenv("EVENTBRIDGE_BUS_NAME", ""),

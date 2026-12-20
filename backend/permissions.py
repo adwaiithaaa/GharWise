@@ -57,6 +57,19 @@ ROLE_PERMISSIONS: Dict[str, set] = {
 }
 
 
+def _effective_visibility(member_visibility: str, item_visibility: str, is_parent_or_admin: bool) -> str:
+    values = {member_visibility or "full", item_visibility or "full"}
+    if "private" in values:
+        return "private"
+    if "parents_only" in values and not is_parent_or_admin:
+        return "parents_only"
+    if "busy_only" in values:
+        return "busy_only"
+    if "parents_only" in values:
+        return "parents_only"
+    return "full"
+
+
 class PermissionError(Exception):
     def __init__(self, message: str, status_code: int = 403):
         super().__init__(message)
@@ -112,7 +125,11 @@ def filter_event_for_viewer(
     owner = members_by_id.get(owner_id, {})
     is_owner = owner_id == viewer["id"]
     is_parent_or_admin = viewer.get("role") in ("Admin", "Parent")
-    visibility = event.get("visibility") or owner.get("scheduleVisibility") or "full"
+    visibility = _effective_visibility(
+        owner.get("scheduleVisibility") or "full",
+        event.get("visibility") or "full",
+        is_parent_or_admin,
+    )
 
     if is_owner:
         return event
@@ -145,7 +162,11 @@ def filter_schedule_for_viewer(
     owner = members_by_id.get(owner_id, {})
     is_owner = owner_id == viewer.get("id")
     is_parent_or_admin = viewer.get("role") in ("Admin", "Parent")
-    visibility = schedule.get("visibility") or owner.get("scheduleVisibility") or "full"
+    visibility = _effective_visibility(
+        owner.get("scheduleVisibility") or "full",
+        schedule.get("visibility") or "full",
+        is_parent_or_admin,
+    )
 
     if is_owner:
         return schedule

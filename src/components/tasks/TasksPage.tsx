@@ -12,6 +12,7 @@ import { getTodayISO } from '../../data/demoData';
 import { MemberAvatar } from '../common/Illustrations';
 import { StatusBadge } from '../common/StatusBadge';
 import { QuickTaskModal } from '../dashboard/QuickModals';
+import { TaskDeleteConfirmation } from './TaskDeleteConfirmation';
 
 export const TasksPage: React.FC = () => {
   const {
@@ -28,8 +29,12 @@ export const TasksPage: React.FC = () => {
   const [tab, setTab] = useState<'all' | 'pending' | 'overdue' | 'completed'>('all');
   const [memberFilter, setMemberFilter] = useState<string>('all');
   const [modalOpen, setModalOpen] = useState(false);
+  const [updatingTaskId, setUpdatingTaskId] = useState<string | null>(null);
+  const [taskToDeleteId, setTaskToDeleteId] = useState<string | null>(null);
+  const [deletingTask, setDeletingTask] = useState(false);
 
   const today = getTodayISO();
+  const taskToDelete = tasks.find((task) => task.id === taskToDeleteId);
 
   const counts = useMemo(() => {
     const pending = tasks.filter((t) => t.status === 'Pending');
@@ -137,8 +142,14 @@ export const TasksPage: React.FC = () => {
               >
                 <div className="flex items-start gap-3">
                   <button
-                    onClick={() => toggleTaskStatus(task.id)}
-                    className={`mt-0.5 h-5 w-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                    type="button"
+                    disabled={updatingTaskId === task.id}
+                    aria-label={task.status === 'Completed' ? `Reopen ${task.title}` : `Complete ${task.title}`}
+                    onClick={async () => {
+                      setUpdatingTaskId(task.id);
+                      try { await toggleTaskStatus(task.id); } finally { setUpdatingTaskId(null); }
+                    }}
+                    className={`mt-0.5 h-5 w-5 rounded-md border flex items-center justify-center shrink-0 transition-colors disabled:opacity-50 ${
                       task.status === 'Completed'
                         ? 'bg-[#236B45] border-[#236B45] text-white'
                         : 'bg-white border-[#C9C1AE] hover:border-[#236B45]'
@@ -202,7 +213,7 @@ export const TasksPage: React.FC = () => {
                   </div>
                   {can('create_task') && (
                     <button
-                      onClick={() => deleteTask(task.id)}
+                      onClick={() => setTaskToDeleteId(task.id)}
                       className="p-1.5 rounded-lg text-[#8D9991] hover:text-[#B2432F] hover:bg-[#FCEBE7]"
                       aria-label="Delete task"
                     >
@@ -217,6 +228,20 @@ export const TasksPage: React.FC = () => {
       </div>
 
       <QuickTaskModal open={modalOpen} onClose={() => setModalOpen(false)} />
+      <TaskDeleteConfirmation
+        open={Boolean(taskToDelete)}
+        taskTitle={taskToDelete?.title}
+        loading={deletingTask}
+        onCancel={() => setTaskToDeleteId(null)}
+        onConfirm={async () => {
+          if (!taskToDelete) return;
+          setDeletingTask(true);
+          try {
+            const deleted = await deleteTask(taskToDelete.id);
+            if (deleted) setTaskToDeleteId(null);
+          } finally { setDeletingTask(false); }
+        }}
+      />
     </div>
   );
 };

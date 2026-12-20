@@ -16,8 +16,11 @@ from .coordinator import (
     build_household_availability_overview,
     coordinate_natural_language,
     detect_conflicts,
+    validate_event_update_payload,
     validate_grocery_payload,
     validate_schedule_payload,
+    validate_task_update_payload,
+    scan_household_for_suggestions,
 )
 from .gmail_service import (
     GmailAuthError,
@@ -44,6 +47,7 @@ from .permissions import (
     PermissionError as GharPermissionError,
     filter_event_for_viewer,
     filter_schedule_for_viewer,
+    has_permission,
     require_household_member,
     require_permission,
 )
@@ -77,6 +81,11 @@ app.add_middleware(
 class CoordinateRequest(BaseModel):
     instruction: str
     referenceDate: Optional[str] = None
+
+
+class SuggestionsScanRequest(BaseModel):
+    referenceDate: Optional[str] = None
+    horizonDays: Optional[int] = None
 
 
 class InboxConfirmRequest(BaseModel):
@@ -175,9 +184,120 @@ def get_workspace(
         )
         if sc is not None
     ]
+    bundle["notifications"] = [
+        {**notification, "read": viewer["id"] in notification.get("readBy", [])}
+        if isinstance(notification.get("readBy"), list)
+        else notification
+        for notification in bundle.get("notifications", [])
+    ]
+    bundle["currentMember"] = viewer
     bundle["gmailStatus"] = get_gmail_status(_REPO, _TOKEN_STORE, _CONFIG, x_household_id, x_demo_user_id)
     bundle["whatsappStatus"] = get_whatsapp_status(_REPO, _CONFIG, x_household_id)
     return bundle
+
+
+@app.post("/api/notifications/read")
+def mark_notifications_read(
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    updated_count = 0
+    for notification in bundle.get("notifications", []):
+        read_by = list(notification.get("readBy") or [])
+        if viewer["id"] not in read_by:
+            read_by.append(viewer["id"])
+            _REPO.put_entity("notifications", {**notification, "readBy": read_by}, "NOTIFICATION")
+            updated_count += 1
+    return {"updated": updated_count}
+
+
+@app.patch("/api/profile")
+async def update_profile(
+    request: Request,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    body = await request.json()
+    display_name = str(body.get("displayName") or "").strip()
+    if not display_name or len(display_name) > 80:
+        raise HTTPException(status_code=400, detail="Display name must be 1 to 80 characters.")
+    updated = {**viewer, "name": display_name, "displayName": display_name}
+    updated["updatedAt"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    _REPO.put_entity("members", updated, "MEMBER")
+    return {"member": updated}
+
+
+@app.patch("/api/profile/preferences")
+async def update_profile_preferences(
+    request: Request,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    _, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    body = await request.json()
+    preferences = body.get("preferences")
+    if not isinstance(preferences, dict):
+        raise HTTPException(status_code=400, detail="Preferences must be an object.")
+    date_format = preferences.get("dateFormat", "DD/MM/YYYY")
+    time_format = preferences.get("timeFormat", "12h")
+    notifications = preferences.get("notifications", {})
+    if date_format not in {"DD/MM/YYYY", "MM/DD/YYYY", "YYYY-MM-DD"}:
+        raise HTTPException(status_code=400, detail="Invalid date format.")
+    if time_format not in {"12h", "24h"}:
+        raise HTTPException(status_code=400, detail="Invalid time format.")
+    allowed_notifications = {"taskAssignments", "calendarUpdates", "reminders"}
+    if not isinstance(notifications, dict) or any(
+        key not in allowed_notifications or not isinstance(value, bool)
+        for key, value in notifications.items()
+    ):
+        raise HTTPException(status_code=400, detail="Invalid notification preferences.")
+    updated = dict(viewer)
+    updated["preferences"] = {
+        "dateFormat": date_format,
+        "timeFormat": time_format,
+        "notifications": {key: bool(notifications.get(key, True)) for key in allowed_notifications},
+    }
+    _REPO.put_entity("members", updated, "MEMBER")
+    return {"member": updated}
+
+
+@app.patch("/api/members/{member_id}")
+async def update_household_member(
+    member_id: str,
+    request: Request,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    target = next((member for member in bundle["members"] if member.get("id") == member_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Household member not found.")
+    body = await request.json()
+    updated = dict(target)
+    if "role" in body:
+        if not has_permission(viewer.get("role", ""), "manage_roles"):
+            raise HTTPException(status_code=403, detail="Only an Admin can change household roles.")
+        role = body.get("role")
+        if role not in {"Admin", "Parent", "Member", "Child"}:
+            raise HTTPException(status_code=400, detail="Invalid household role.")
+        if target.get("role") == "Admin" and role != "Admin":
+            admin_count = sum(1 for member in bundle["members"] if member.get("role") == "Admin")
+            if admin_count <= 1:
+                raise HTTPException(status_code=409, detail="The household must keep at least one Admin.")
+        updated["role"] = role
+    if "scheduleVisibility" in body:
+        if member_id != viewer["id"] and not has_permission(viewer.get("role", ""), "manage_roles"):
+            raise HTTPException(status_code=403, detail="You can only change your own schedule visibility.")
+        visibility = body.get("scheduleVisibility")
+        if visibility not in {"full", "busy_only", "parents_only", "private"}:
+            raise HTTPException(status_code=400, detail="Invalid schedule visibility.")
+        updated["scheduleVisibility"] = visibility
+    if not ({"role", "scheduleVisibility"} & set(body)):
+        raise HTTPException(status_code=400, detail="No supported member fields were provided.")
+    _REPO.put_entity("members", updated, "MEMBER")
+    return {"member": updated}
 
 
 @app.get("/api/schedules")
@@ -365,7 +485,65 @@ def ai_coordinate(
     if not payload.instruction.strip():
         raise HTTPException(status_code=400, detail="Instruction text is required.")
     ref_date = payload.referenceDate or datetime.now().strftime("%Y-%m-%d")
-    return coordinate_natural_language(payload.instruction, bundle, ref_date, _CONFIG)
+    members_by_id = {m["id"]: m for m in bundle["members"]}
+    coord_bundle = dict(bundle)
+    coord_bundle["events"] = [
+        ev
+        for ev in (filter_event_for_viewer(e, viewer, members_by_id) for e in bundle["events"])
+        if ev is not None
+    ]
+    coord_bundle["personalSchedules"] = [
+        sc
+        for sc in (
+            filter_schedule_for_viewer(s, viewer, members_by_id)
+            for s in bundle.get("personalSchedules", [])
+        )
+        if sc is not None
+    ]
+    return coordinate_natural_language(payload.instruction, coord_bundle, ref_date, _CONFIG)
+
+
+@app.post("/api/ai/suggestions/scan")
+def ai_suggestions_scan(
+    payload: SuggestionsScanRequest,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    _require_perm(viewer, "use_ai_coordinator")
+    members_by_id = {m["id"]: m for m in bundle["members"]}
+    visible_events = [
+        ev
+        for ev in (filter_event_for_viewer(e, viewer, members_by_id) for e in bundle["events"])
+        if ev is not None
+    ]
+    visible_schedules = [
+        sc
+        for sc in (
+            filter_schedule_for_viewer(s, viewer, members_by_id)
+            for s in bundle.get("personalSchedules", [])
+        )
+        if sc is not None
+    ]
+    ref_date = payload.referenceDate or datetime.now().strftime("%Y-%m-%d")
+    horizon_days = max(1, min(30, int(payload.horizonDays or 14)))
+    new_suggestions = scan_household_for_suggestions(
+        bundle["members"],
+        visible_events,
+        bundle.get("tasks", []),
+        visible_schedules,
+        bundle.get("suggestions", []),
+        ref_date,
+        household_id=x_household_id,
+        horizon_days=horizon_days,
+    )
+    for sug in new_suggestions:
+        _REPO.put_entity("suggestions", sug, "SUGGESTION")
+    return {
+        "suggestions": new_suggestions,
+        "created": len(new_suggestions),
+        "scannedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
 
 
 @app.post("/api/events", status_code=201)
@@ -405,6 +583,115 @@ def create_event(
     return {"event": new_event, "conflicts": conflicts}
 
 
+@app.patch("/api/events/{event_id}")
+@app.put("/api/events/{event_id}")
+async def update_event(
+    event_id: str,
+    request: Request,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    existing = next(
+        (e for e in bundle.get("events", []) if e.get("id") == event_id),
+        None,
+    )
+    if not existing:
+        raise HTTPException(status_code=404, detail="Calendar event not found in household.")
+
+    viewer_role = viewer.get("role", "")
+    is_event_owner = (
+        existing.get("memberId") == viewer["id"]
+        or existing.get("assignedToId") == viewer["id"]
+    )
+    can_edit_any = has_permission(viewer_role, "edit_any_event")
+    can_create_events = has_permission(viewer_role, "create_event")
+    if not (can_edit_any or (can_create_events and is_event_owner)):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: you do not have permission to modify this event.",
+        )
+
+    body = await request.json()
+    reassignment_keys = {"memberId", "assignedToId"}
+    if reassignment_keys.intersection(body.keys()) and not can_edit_any:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: only Admin or Parent roles can reassign event ownership.",
+        )
+
+    merged, err = validate_event_update_payload(existing, body, bundle["members"])
+    if err or not merged:
+        raise HTTPException(status_code=400, detail=err or "Invalid event update data.")
+
+    conflicts = []
+    schedule_fields = {"memberId", "assignedToId", "date", "startTime", "endTime"}
+    if schedule_fields.intersection(body.keys()):
+        members_by_id = {m["id"]: m for m in bundle["members"]}
+        visible_events = [
+            ev
+            for ev in (filter_event_for_viewer(e, viewer, members_by_id) for e in bundle["events"])
+            if ev is not None
+        ]
+        visible_schedules = [
+            sc
+            for sc in (
+                filter_schedule_for_viewer(s, viewer, members_by_id)
+                for s in bundle.get("personalSchedules", [])
+            )
+            if sc is not None
+        ]
+        conflict_member_ids = {
+            mid
+            for mid in (merged.get("memberId"), merged.get("assignedToId"))
+            if mid
+        }
+        deduped: Dict[str, Dict[str, Any]] = {}
+        for mid in conflict_member_ids:
+            for c in detect_conflicts(
+                visible_events,
+                mid,
+                merged["date"],
+                merged["startTime"],
+                merged["endTime"],
+                personal_schedules=visible_schedules,
+                exclude_event_id=event_id,
+            ):
+                deduped[f"{c.get('source')}:{c.get('eventId')}"] = c
+        conflicts = list(deduped.values())
+        if conflicts:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "Event update rejected: the new schedule conflicts with existing commitments.",
+                    "conflicts": conflicts,
+                },
+            )
+
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    merged["updatedAt"] = now_iso
+    _REPO.put_entity("events", merged, "EVENT")
+    return {"event": merged, "conflicts": conflicts}
+
+
+@app.delete("/api/events/{event_id}")
+def delete_event(
+    event_id: str,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    existing = next((item for item in bundle["events"] if item.get("id") == event_id), None)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Calendar event not found in household.")
+    is_owner = existing.get("memberId") == viewer["id"] or existing.get("assignedToId") == viewer["id"]
+    if not (has_permission(viewer.get("role", ""), "delete_any_event") or (is_owner and has_permission(viewer.get("role", ""), "create_event"))):
+        raise HTTPException(status_code=403, detail="Access denied: you do not have permission to delete this event.")
+    if not _REPO.delete_entity("events", x_household_id, event_id, "EVENT"):
+        raise HTTPException(status_code=404, detail="Calendar event not found in household.")
+    return {"deleted": True, "eventId": event_id}
+
+
 @app.post("/api/tasks", status_code=201)
 def create_task(
     payload: CreateTaskRequest,
@@ -428,6 +715,84 @@ def create_task(
     }
     _REPO.put_entity("tasks", task, "TASK")
     return {"task": task}
+
+
+@app.patch("/api/tasks/{task_id}")
+@app.put("/api/tasks/{task_id}")
+async def update_task(
+    task_id: str,
+    request: Request,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    existing = next(
+        (t for t in bundle.get("tasks", []) if t.get("id") == task_id),
+        None,
+    )
+    if not existing:
+        raise HTTPException(status_code=404, detail="Task not found in household.")
+
+    viewer_role = viewer.get("role", "")
+    is_creator = existing.get("createdById") == viewer["id"]
+    is_assignee = existing.get("assignedToId") == viewer["id"]
+    can_assign_any = has_permission(viewer_role, "assign_any_task")
+    if not (can_assign_any or is_creator or is_assignee):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: you do not have permission to modify this task.",
+        )
+
+    body = await request.json()
+    if (
+        "assignedToId" in body
+        and str(body.get("assignedToId") or "") != str(existing.get("assignedToId") or "")
+        and not can_assign_any
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: only Admin or Parent roles can reassign tasks.",
+        )
+
+    merged, err = validate_task_update_payload(existing, body, bundle["members"])
+    if err or not merged:
+        raise HTTPException(status_code=400, detail=err or "Invalid task update data.")
+
+    if (
+        "assignedToId" in body
+        and "accepted" not in body
+        and merged.get("assignedToId") != existing.get("assignedToId")
+    ):
+        merged["accepted"] = False
+
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    merged["updatedAt"] = now_iso
+    _REPO.put_entity("tasks", merged, "TASK")
+    return {"task": merged}
+
+
+@app.delete("/api/tasks/{task_id}")
+def delete_task(
+    task_id: str,
+    x_household_id: str = Header(default="hh-sharma"),
+    x_demo_user_id: str = Header(default="mem-adwaitha"),
+):
+    bundle, viewer = _resolve_viewer(x_household_id, x_demo_user_id)
+    existing = next((task for task in bundle.get("tasks", []) if task.get("id") == task_id), None)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Task not found in household.")
+
+    is_creator = existing.get("createdById") == viewer["id"]
+    is_assignee = existing.get("assignedToId") == viewer["id"]
+    can_manage_any = has_permission(viewer.get("role", ""), "assign_any_task")
+    if viewer.get("role") == "Child" or not (can_manage_any or is_creator or is_assignee):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: you do not have permission to delete this task.",
+        )
+    if not _REPO.delete_entity("tasks", x_household_id, task_id, "TASK"):
+        raise HTTPException(status_code=404, detail="Task not found in household.")
+    return {"deleted": True, "taskId": task_id}
 
 
 @app.get("/api/groceries")

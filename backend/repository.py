@@ -3,7 +3,7 @@
 import json
 import os
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
@@ -681,13 +681,14 @@ class HouseholdRepository:
             from boto3.dynamodb.conditions import Key  # type: ignore
 
             items = self._query_all(
-                IndexName="GSI1",
-                KeyConditionExpression=(
-                    Key("GSI1PK").eq(f"USER#{cognito_sub}")
-                    & Key("GSI1SK").eq(f"HOUSEHOLD#{household_id}")
-                ),
+                KeyConditionExpression=Key("PK").eq(f"HOUSEHOLD#{household_id}"),
+                ConsistentRead=True,
             )
-            return _strip_ddb_keys(items[0]) if items else None
+            member = next(
+                (item for item in items if item.get("SK", "").startswith("MEMBER#") and item.get("cognitoSub") == cognito_sub),
+                None,
+            )
+            return _strip_ddb_keys(member) if member else None
 
         with self._lock:
             return next(
@@ -767,24 +768,131 @@ class HouseholdRepository:
             return None
         if self.config.is_aws_enabled:
             from boto3.dynamodb.conditions import Key  # type: ignore
-
-            items = self._query_all(
-                IndexName="GSI2",
-                KeyConditionExpression=Key("GSI2PK").eq(f"INVITE#{code}"),
-            )
-            return _strip_ddb_keys(items[0]) if items else None
+            table = self._get_table()
+            registry = table.get_item(Key={"PK": f"INVITE#{code}", "SK": "CODE"}).get("Item")
+            household_id = None
+            if registry:
+                clean_registry = _strip_ddb_keys(registry)
+                if clean_registry.get("status") != "active":
+                    return None
+                expires_at = clean_registry.get("expiresAt")
+                if expires_at:
+                    try:
+                        expiry = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+                        if expiry.tzinfo is None:
+                            expiry = expiry.replace(tzinfo=timezone.utc)
+                        if expiry <= datetime.now(timezone.utc):
+                            return None
+                    except (TypeError, ValueError):
+                        return None
+                household_id = clean_registry.get("householdId")
+            else:
+                items = self._query_all(
+                    IndexName="GSI2",
+                    KeyConditionExpression=Key("GSI2PK").eq(f"INVITE#{code}"),
+                )
+                candidate_ids = {item.get("id") for item in items if item.get("id")}
+                if len(candidate_ids) != 1:
+                    return None
+                household_id = next(iter(candidate_ids))
+            if not household_id:
+                return None
+            latest = table.get_item(Key={"PK": f"HOUSEHOLD#{household_id}", "SK": "META"}).get("Item")
+            if not latest:
+                return None
+            household = _strip_ddb_keys(latest)
+            if str(household.get("inviteCode", "")).upper() != code:
+                return None
+            expires_at = household.get("inviteCodeExpiresAt")
+            if expires_at:
+                try:
+                    expiry = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+                    if expiry.tzinfo is None:
+                        expiry = expiry.replace(tzinfo=timezone.utc)
+                    if expiry <= datetime.now(timezone.utc):
+                        return None
+                except (TypeError, ValueError):
+                    return None
+            return household
 
         with self._lock:
-            return next(
+            household = next(
                 (h for h in self._data["households"] if h["inviteCode"].upper() == code),
                 None,
             )
+            if not household:
+                return None
+            expires_at = household.get("inviteCodeExpiresAt")
+            if expires_at:
+                try:
+                    expiry = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+                    if expiry.tzinfo is None:
+                        expiry = expiry.replace(tzinfo=timezone.utc)
+                    if expiry <= datetime.now(timezone.utc):
+                        return None
+                except (TypeError, ValueError):
+                    return None
+            return dict(household)
+
+    def regenerate_household_invite(
+        self, household_id: str, invite_code: str, expires_at: str
+    ) -> Dict[str, Any]:
+        if self.config.is_aws_enabled:
+            raw = self._get_table().get_item(
+                Key={"PK": f"HOUSEHOLD#{household_id}", "SK": "META"}
+            ).get("Item")
+            household = _strip_ddb_keys(raw) if raw else None
+        else:
+            with self._lock:
+                item = next((h for h in self._data.get("households", []) if h.get("id") == household_id), None)
+                household = dict(item) if item else None
+        if not household:
+            raise KeyError("Household not found.")
+        old_code = str(household.get("inviteCode", "")).upper()
+        new_code = invite_code.strip().upper()
+        updated = {
+            **household,
+            "inviteCode": new_code,
+            "inviteCodeExpiresAt": expires_at,
+            "inviteCodeStatus": "active",
+        }
+        if self.config.is_aws_enabled:
+            table = self._get_table()
+            new_key = {"PK": f"INVITE#{new_code}", "SK": "CODE"}
+            table.put_item(
+                Item=_to_ddb_value({
+                    **new_key,
+                    "householdId": household_id,
+                    "status": "active",
+                    "expiresAt": expires_at,
+                }),
+                ConditionExpression="attribute_not_exists(PK) AND attribute_not_exists(SK)",
+            )
+            table.put_item(Item=self._build_ddb_item(updated, "META"))
+            if old_code:
+                table.put_item(Item=_to_ddb_value({
+                    "PK": f"INVITE#{old_code}",
+                    "SK": "CODE",
+                    "householdId": household_id,
+                    "status": "revoked",
+                    "revokedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                }))
+            return updated
+        with self._lock:
+            for item in self._data.get("households", []):
+                if item.get("id") == household_id:
+                    item.update(updated)
+                    self._save_local()
+                    return dict(item)
+        raise KeyError("Household not found.")
 
     def create_household(self, household: Dict[str, Any], founder: Dict[str, Any]) -> Dict[str, Any]:
         if self.config.is_aws_enabled:
             table = self._get_table()
             hh_item = self._build_ddb_item(household, "META")
             founder_item = self._build_ddb_item(founder, "MEMBER")
+            invite_key = {"PK": f"INVITE#{str(household['inviteCode']).upper()}", "SK": "CODE"}
+            invite_registered = False
 
             table.put_item(
                 Item=hh_item,
@@ -792,6 +900,16 @@ class HouseholdRepository:
             )
 
             try:
+                table.put_item(
+                    Item=_to_ddb_value({
+                        **invite_key,
+                        "householdId": household["id"],
+                        "status": "active",
+                        "expiresAt": household.get("inviteCodeExpiresAt"),
+                    }),
+                    ConditionExpression="attribute_not_exists(PK) AND attribute_not_exists(SK)",
+                )
+                invite_registered = True
                 cognito_sub = founder.get("cognitoSub")
                 if cognito_sub and self.get_household_member_by_sub(household["id"], cognito_sub):
                     raise DuplicateMembershipError(
@@ -809,6 +927,11 @@ class HouseholdRepository:
                     )
                 except Exception:
                     pass
+                if invite_registered:
+                    try:
+                        table.delete_item(Key=invite_key)
+                    except Exception:
+                        pass
                 raise
 
             return {"household": household, "member": founder}
@@ -826,10 +949,31 @@ class HouseholdRepository:
         if cognito_sub:
             existing = self.get_household_member_by_sub(household_id, cognito_sub)
             if existing:
-                raise DuplicateMembershipError(
-                    "User is already a member of this household."
+                return existing
+        if self.config.is_aws_enabled:
+            table = self._get_table()
+            item = self._build_ddb_item(member, "MEMBER")
+            try:
+                table.put_item(
+                    Item=item,
+                    ConditionExpression="attribute_not_exists(PK) AND attribute_not_exists(SK)",
                 )
-        return self.put_entity("members", member, "MEMBER")
+            except Exception:
+                existing = self.get_entity("members", household_id, member["id"], "MEMBER")
+                if existing and existing.get("cognitoSub") == cognito_sub:
+                    return existing
+                raise
+            return member
+        with self._lock:
+            existing = next(
+                (m for m in self._data.get("members", []) if m.get("householdId") == household_id and m.get("cognitoSub") == cognito_sub),
+                None,
+            )
+            if existing:
+                return dict(existing)
+            self._data.setdefault("members", []).append(member)
+            self._save_local()
+            return member
 
     def list_all_members(self) -> List[Dict[str, Any]]:
         if self.config.is_aws_enabled:

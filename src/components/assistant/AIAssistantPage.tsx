@@ -1,407 +1,197 @@
 import React, { useMemo, useState } from 'react';
-import {
-  AlertTriangle,
-  BrainCircuit,
-  CalendarClock,
-  Check,
-  Mic,
-  MicOff,
-  Send,
-  Sparkles,
-  Volume2,
-  X,
-} from 'lucide-react';
+import { AlertTriangle, CalendarClock, Loader2, RefreshCw, Send, Sparkles, X } from 'lucide-react';
 import { useGharWise } from '../../context/GharWiseContext';
-import { getTodayISO } from '../../data/demoData';
-import { detectConflicts, formatTime12h } from '../../services/coordinatorEngine';
-import { CoordinatorActionResponse } from '../../types';
+import { detectConflicts } from '../../services/coordinatorEngine';
+import { CoordinatorActionResponse, CoordinatorRecommendation } from '../../types';
 import { StatusBadge } from '../common/StatusBadge';
 
-interface ChatTurn {
-  id: string;
-  role: 'user' | 'assistant';
-  text: string;
-  response?: CoordinatorActionResponse;
-  applied?: boolean;
-}
-
-const EXAMPLE_QUERIES = [
-  'Mom has work until 8 PM. Aarav has swimming at 5:30 PM. Dad is free after 5.',
-  'Who is free to pick up Aarav tomorrow?',
-  'What does everyone have planned this weekend?',
-  'When is our electricity bill due?',
-  'Add swimming class every Tuesday at 5:30 PM.',
-  'Plan a Diwali gathering for 15 guests.',
+const EXAMPLES = [
+  'Who should handle grocery shopping this weekend?',
+  'Find someone to pick up Dad on Friday.',
+  'Reschedule the dentist appointment.',
+  'Who has the least workload this week?',
+  'What household responsibilities need attention?',
 ];
+
+interface Turn { id: string; prompt: string; response?: CoordinatorActionResponse; error?: string }
+
+export const CoordinatorRecommendationCard: React.FC<{
+  recommendation: CoordinatorRecommendation;
+  action?: NonNullable<CoordinatorActionResponse['proposedAction']>;
+  onApprove: () => void;
+  onModify: () => void;
+  onReject: () => void;
+  disabled?: boolean;
+}> = ({ recommendation, action, onApprove, onModify, onReject, disabled = false }) => {
+  const state = recommendation.availabilityState || 'Unknown';
+  const badgeClass = state === 'Available'
+    ? 'bg-[#E6F2EA] text-[#1D5C3B] border-[#C6DFCD]'
+    : state === 'Busy' ? 'bg-[#FCEBE7] text-[#9E3B2C] border-[#F4CBC3]' : 'bg-[#F3F1EA] text-[#5E6E64] border-[#DDD8C9]';
+  return <div className="rounded-2xl border bg-[#FDFCF9] border-[#EAE3D2] p-4">
+    <div className="flex justify-between gap-3"><div><p className="text-sm font-bold text-[#1E2B24]">{recommendation.memberName || 'Family member'}</p><p className="text-xs text-[#5E6E64] mt-1">{action?.title || 'Coordination recommendation'}</p></div><span className={`h-fit rounded-full border px-2.5 py-1 text-[11px] font-bold ${badgeClass}`}>{state}</span></div>
+    <p className="mt-3 text-xs text-[#425148]">{recommendation.date || action?.date || 'Date flexible'}{recommendation.startTime || action?.startTime ? ` · ${recommendation.startTime || action?.startTime}–${recommendation.endTime || action?.endTime}` : ''}</p>
+    <p className="mt-2 text-xs text-[#5E6E64]">{recommendation.explanation}</p>
+    {(recommendation.dayLoadCount !== undefined || recommendation.score !== undefined) && <p className="mt-2 text-[11px] text-[#718076]">{recommendation.dayLoadCount !== undefined ? `${recommendation.dayLoadCount} existing commitment(s)` : `Recommendation score ${recommendation.score}`}</p>}
+    {!!recommendation.conflicts?.length && <div className="mt-2 text-xs text-[#9E3B2C]">{recommendation.conflicts.map((conflict, index) => <p key={index}>Conflict: {conflict.reason}</p>)}</div>}
+    {!disabled && state !== 'Busy' && action && <div className="mt-3 flex gap-2"><button type="button" onClick={onApprove} className="rounded-lg bg-[#236B45] px-3 py-2 text-xs font-bold text-white">Approve</button><button type="button" onClick={onModify} className="rounded-lg border border-[#DDD5C2] px-3 py-2 text-xs font-bold text-[#405047]">Modify</button><button type="button" onClick={onReject} className="rounded-lg border border-[#DDD5C2] px-3 py-2 text-xs font-bold text-[#6A7970]">Reject</button></div>}
+  </div>;
+};
+
+export const CoordinatorRequestStatus: React.FC<{ loading?: boolean; error?: string; success?: string }> = ({ loading, error, success }) => {
+  if (loading) return <div role="status" className="flex items-center gap-2 text-sm text-[#236B45]"><Loader2 size={16} className="animate-spin"/> Checking schedules and workload...</div>;
+  if (error) return <div role="alert" className="rounded-xl bg-[#FCEBE7] p-3 text-sm text-[#9E3B2C]">{error}</div>;
+  if (success) return <div role="status" className="rounded-2xl bg-[#E6F2EA] border border-[#C6DFCD] px-4 py-3 text-sm text-[#1D5C3B]">{success}</div>;
+  return null;
+};
 
 export const AIAssistantPage: React.FC = () => {
   const {
-    suggestions,
-    members,
-    allHouseholdEvents,
-    allHouseholdSchedules,
-    askCoordinator,
-    commitCoordinatorAction,
-    respondToSuggestion,
-    setActiveNav,
-    can,
+    suggestions, members, currentUser, allHouseholdEvents, allHouseholdSchedules, tasks, askCoordinator,
+    commitCoordinatorAction, respondToSuggestion, scanCoordinatorSuggestions, can, backendMode,
   } = useGharWise();
-  const [input, setInput] = useState('');
-  const [listening, setListening] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [turns, setTurns] = useState<ChatTurn[]>([
-    {
-      id: 'intro-1',
-      role: 'assistant',
-      text: 'Hello! I am your GharWise AI Coordinator. Ask about household availability, schedule conflicts, task assignments, groceries, bills, or celebration prep into calendar events & tasks. I always require confirmation before changing any household record.',
-    },
-  ]);
+  const [prompt, setPrompt] = useState('');
+  const [turns, setTurns] = useState<Turn[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [scanBusy, setScanBusy] = useState(false);
+  const [pending, setPending] = useState<{ action: NonNullable<CoordinatorActionResponse['proposedAction']>; responseId: string; suggestionId?: string; alternatives?: CoordinatorRecommendation[] } | null>(null);
+  const [assigneeId, setAssigneeId] = useState('');
+  const [alternate, setAlternate] = useState<CoordinatorRecommendation | null>(null);
+  const [success, setSuccess] = useState('');
+  const [dismissed, setDismissed] = useState<string[]>([]);
+  const pendingSuggestions = useMemo(() => suggestions.filter((s) => s.status === 'pending'), [suggestions]);
+  const upcomingConflicts = useMemo(() => {
+    const today = new Date().toISOString().slice(0, 10);
+    const found = new Map<string, { title: string; date: string; reason: string }>();
+    for (const event of allHouseholdEvents) {
+      if (event.date < today || !event.memberId) continue;
+      const conflicts = detectConflicts(allHouseholdEvents, event.memberId, event.date, event.startTime, event.endTime, 15, event.id, allHouseholdSchedules);
+      conflicts.forEach((conflict) => found.set(`${event.id}:${conflict.eventId || conflict.reason}`, { title: event.title, date: event.date, reason: conflict.reason }));
+    }
+    return [...found.values()].slice(0, 3);
+  }, [allHouseholdEvents, allHouseholdSchedules]);
+  const adults = members.filter((member) => member.role !== 'Child');
+  const assignableAdults = can('assign_any_task') ? adults : adults.filter((member) => member.id === currentUser.id);
 
-  const pendingSuggestions = useMemo(
-    () => suggestions.filter((s) => s.status === 'pending'),
-    [suggestions]
-  );
+  const ask = async (value: string) => {
+    const query = value.trim();
+    if (!query || busy || !can('use_ai_coordinator')) return;
+    const turnId = `turn-${Date.now()}`;
+    setTurns((current) => [...current, { id: turnId, prompt: query }]);
+    setPrompt(''); setBusy(true); setSuccess('');
+    try {
+      const response = await askCoordinator(query);
+      setTurns((current) => current.map((turn) => turn.id === turnId ? { ...turn, response } : turn));
+    } catch (error) {
+      setTurns((current) => current.map((turn) => turn.id === turnId ? { ...turn, error: error instanceof Error ? error.message : 'The coordinator could not complete this request.' } : turn));
+    } finally { setBusy(false); }
+  };
 
-  const liveConflicts = useMemo(() => {
-    const today = getTodayISO();
-    const seen = new Set<string>();
-    const results: Array<{ eventTitle: string; memberName: string; reason: string; date: string }> =
-      [];
-    for (const ev of allHouseholdEvents) {
-      if (ev.date < today) continue;
-      const found = detectConflicts(
-        allHouseholdEvents,
-        ev.memberId,
-        ev.date,
-        ev.startTime,
-        ev.endTime,
-        15,
-        ev.id,
-        allHouseholdSchedules
-      );
-      if (found.length > 0) {
-        const key = `${ev.id}:${found[0].eventId}`;
-        const reverseKey = `${found[0].eventId}:${ev.id}`;
-        if (seen.has(key) || seen.has(reverseKey)) continue;
-        seen.add(key);
-        const owner = members.find((m) => m.id === ev.memberId);
-        results.push({
-          eventTitle: ev.title,
-          memberName: owner?.name || 'Member',
-          reason: found[0].reason,
-          date: ev.date,
-        });
+  const stageApproval = (action: NonNullable<CoordinatorActionResponse['proposedAction']>, responseId: string, suggestionId?: string, alternatives?: CoordinatorRecommendation[]) => {
+    setPending({ action, responseId, suggestionId, alternatives });
+    setAssigneeId(action.assignedToId || action.memberId || '');
+    setAlternate(null);
+    setSuccess('');
+  };
+
+  const confirm = async () => {
+    if (!pending || !can('confirm_ai_suggestion')) return;
+    const action = { ...pending.action };
+    if (assigneeId && (action.type === 'assign_responsibility' || action.type === 'create_task')) action.assignedToId = assigneeId;
+    if (assigneeId && action.type === 'create_event') action.memberId = assigneeId;
+    if (alternate?.action) Object.assign(action, alternate.action);
+    setBusy(true);
+    try {
+      let ok: boolean;
+      if (pending.suggestionId) {
+        ok = await respondToSuggestion(pending.suggestionId, assigneeId && assigneeId !== pending.action.assignedToId ? 'modify' : 'accept', assigneeId || undefined);
+      } else {
+        ok = await commitCoordinatorAction(action);
       }
-    }
-    return results;
-  }, [allHouseholdEvents, allHouseholdSchedules, members]);
-
-  const sendPrompt = async (promptText: string) => {
-    const trimmed = promptText.trim();
-    if (!trimmed) return;
-
-    const userTurn: ChatTurn = {
-      id: `u-${Date.now()}`,
-      role: 'user',
-      text: trimmed,
-    };
-    setTurns((prev) => [...prev, userTurn]);
-    setInput('');
-    setLoading(true);
-
-    try {
-      const res = await askCoordinator(trimmed);
-      const aiTurn: ChatTurn = {
-        id: `a-${Date.now()}`,
-        role: 'assistant',
-        text: res.reply,
-        response: res,
-        applied: false,
-      };
-      setTurns((prev) => [...prev, aiTurn]);
-    } catch (err) {
-      setTurns((prev) => [
-        ...prev,
-        {
-          id: `a-${Date.now()}`,
-          role: 'assistant',
-          text:
-            err instanceof Error
-              ? err.message
-              : 'Unable to reach AI Family Coordinator backend.',
-        },
-      ]);
-    } finally {
-      setLoading(false);
-    }
+      if (ok) {
+        setSuccess('Confirmed. The household view reflects the server response.');
+        setDismissed((current) => [...current, pending.responseId]);
+        setPending(null);
+      }
+    } finally { setBusy(false); }
   };
 
-  const handleVoiceToggle = () => {
-    const SpeechRecognition =
-      (window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown }).SpeechRecognition ||
-      (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
-
-    if (!SpeechRecognition) {
-      // Clean browser fallback when SpeechRecognition API is unavailable
-      setInput('Who is free to pick up Aarav tomorrow?');
-      return;
-    }
-
-    if (listening) {
-      setListening(false);
-      return;
-    }
-
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const recognition = new (SpeechRecognition as any)();
-      recognition.lang = 'en-IN';
-      recognition.interimResults = false;
-      setListening(true);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      recognition.onresult = (event: any) => {
-        const transcript = event.results?.[0]?.[0]?.transcript || '';
-        setInput(transcript);
-        setListening(false);
-      };
-      recognition.onerror = () => setListening(false);
-      recognition.onend = () => setListening(false);
-      recognition.start();
-    } catch {
-      setListening(false);
-    }
+  const refreshSuggestions = async () => {
+    setScanBusy(true);
+    try { await scanCoordinatorSuggestions(); } finally { setScanBusy(false); }
   };
 
-  const handleConfirmAction = (turnId: string, res: CoordinatorActionResponse) => {
-    if (!res.proposedAction) return;
-    commitCoordinatorAction(res.proposedAction);
-    setTurns((prev) =>
-      prev.map((t) => (t.id === turnId ? { ...t, applied: true } : t))
-    );
-  };
+  const eventName = (id?: string) => allHouseholdEvents.find((event) => event.id === id)?.title || 'Existing event';
 
   return (
-    <div className="space-y-6 max-w-4xl mx-auto">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-extrabold text-[#1E2B24]">AI Coordinator</h1>
-          <p className="text-xs sm:text-sm text-[#5E6E64]">
-            Connects household schedules, tasks, groceries, and bills with confirmation-gated
-            recommendations.
-          </p>
+    <main className="max-w-7xl mx-auto space-y-6" aria-label="AI Family Coordinator">
+      <header className="rounded-3xl bg-gradient-to-br from-[#143B26] to-[#236B45] text-white p-6 sm:p-8 shadow-card">
+        <div className="flex flex-wrap justify-between gap-4 items-start">
+          <div className="max-w-3xl">
+            <div className="flex items-center gap-2 text-[#CDE6D4] text-xs font-bold uppercase tracking-[0.16em]"><Sparkles size={16}/> Household coordination</div>
+            <h1 className="mt-2 text-2xl sm:text-3xl font-extrabold">A calmer way to coordinate family life</h1>
+            <p className="mt-2 text-sm text-white/80">Ask for help with responsibilities, schedules and conflicts. Availability stays Available, Busy or Unknown, and changes wait for your confirmation.</p>
+          </div>
+          <StatusBadge label={backendMode === 'aws-connected' ? 'Connected household workspace' : 'Demo workspace'} tone="green" dot />
         </div>
-        <div className="flex items-center gap-2">
-          {pendingSuggestions.length > 0 && (
-            <StatusBadge
-              label={`${pendingSuggestions.length} Pending Decision${
-                pendingSuggestions.length > 1 ? 's' : ''
-              }`}
-              tone="amber"
-              dot
-            />
-          )}
-          <StatusBadge label="Confirmation-Gated Coordinator" tone="green" dot />
-        </div>
+      </header>
+
+      <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.45fr)_minmax(300px,0.75fr)] gap-6 items-start">
+        <section className="space-y-4">
+          <div className="rounded-3xl bg-white border border-[#EAE3D2] shadow-card p-5 sm:p-6">
+            <div className="flex items-center gap-2"><div className="rounded-xl bg-[#E6F2EA] p-2 text-[#236B45]"><Sparkles size={18}/></div><div><h2 className="font-bold text-[#1E2B24]">Ask your coordinator</h2><p className="text-xs text-[#6A7970]">Natural language in, deterministic schedule checks out.</p></div></div>
+            <div className="flex flex-wrap gap-2 mt-4">{EXAMPLES.map((example) => <button key={example} type="button" onClick={() => ask(example)} disabled={busy || !can('use_ai_coordinator')} className="rounded-full border border-[#E5DEC9] bg-[#FAF7EF] px-3 py-1.5 text-xs text-[#405047] hover:border-[#236B45] disabled:opacity-50">{example}</button>)}</div>
+            <form onSubmit={(event) => { event.preventDefault(); void ask(prompt); }} className="mt-4 flex gap-2">
+              <input aria-label="Ask your coordinator" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Describe a task, schedule question or event to reschedule..." className="min-w-0 flex-1 rounded-xl border border-[#DDD5C2] px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-[#236B45]/25" />
+              <button disabled={busy || !prompt.trim() || !can('use_ai_coordinator')} className="inline-flex items-center gap-2 rounded-xl bg-[#236B45] text-white px-4 py-3 text-sm font-bold disabled:opacity-50">{busy ? <Loader2 size={16} className="animate-spin"/> : <Send size={16}/>}<span className="hidden sm:inline">Ask</span></button>
+            </form>
+            {!can('use_ai_coordinator') && <p className="mt-2 text-xs text-[#9E3B2C]">Your account does not have permission to use the coordinator.</p>}
+          </div>
+
+          <CoordinatorRequestStatus success={success} />
+          {turns.map((turn) => <article key={turn.id} className="rounded-3xl bg-white border border-[#EAE3D2] shadow-card p-5 space-y-4">
+            <div className="flex gap-3"><div className="h-8 w-8 shrink-0 rounded-xl bg-[#FAF7EF] grid place-items-center text-[#236B45]"><span className="text-xs font-bold">You</span></div><p className="pt-1 text-sm font-semibold text-[#1E2B24]">{turn.prompt}</p></div>
+            {turn.error ? <CoordinatorRequestStatus error={turn.error} /> : turn.response && <div className="pl-11 space-y-4">
+              <div className="flex flex-wrap gap-2 items-center"><StatusBadge label={turn.response.engine === 'google-gemini' ? 'Gemini + coordinator checks' : turn.response.engine === 'amazon-bedrock' ? 'Bedrock + coordinator checks' : 'Deterministic fallback'} tone={turn.response.engine === 'deterministic-nlp-fallback' ? 'neutral' : 'green'} /><p className="text-sm text-[#34443A]">{turn.response.reply}</p></div>
+              {turn.response.engine === 'deterministic-nlp-fallback' && <p className="text-xs text-[#6A7970]">Handled by the local deterministic coordinator.</p>}
+              {!!turn.response.reasoning.length && <ul className="space-y-1 text-xs text-[#5E6E64]">{turn.response.reasoning.map((reason, index) => <li key={index}>• {reason}</li>)}</ul>}
+              {turn.response.recommendations?.length ? <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">{turn.response.recommendations.map((recommendation, index) => {
+                const action = recommendation.action || turn.response!.proposedAction;
+                const key = `${turn.id}-${index}`;
+                const isDismissed = dismissed.includes(key);
+                return <div key={key} className={isDismissed ? 'opacity-50' : ''}><CoordinatorRecommendationCard recommendation={recommendation} action={action} disabled={!can('confirm_ai_suggestion') || isDismissed} onApprove={() => stageApproval(action!, key, undefined, turn.response?.recommendations)} onModify={() => stageApproval(action!, key, undefined, turn.response?.recommendations)} onReject={() => setDismissed((current) => [...current, key])}/></div>;
+              })}</div> : turn.response.proposedAction && !dismissed.includes(turn.id) && can('confirm_ai_suggestion') && <div className="rounded-2xl border border-[#C6DFCD] bg-[#F5FAF6] p-4"><p className="text-sm font-bold text-[#1E2B24]">Proposed: {turn.response.proposedAction.title}</p><div className="mt-3 flex gap-2"><button type="button" onClick={() => stageApproval(turn.response!.proposedAction!, turn.id)} className="rounded-lg bg-[#236B45] px-3 py-2 text-xs font-bold text-white">Approve</button><button type="button" onClick={() => stageApproval(turn.response!.proposedAction!, turn.id)} className="rounded-lg border border-[#DDD5C2] px-3 py-2 text-xs font-bold text-[#405047]">Modify</button><button type="button" onClick={() => setDismissed((current) => [...current, turn.id])} className="rounded-lg border border-[#DDD5C2] px-3 py-2 text-xs font-bold text-[#6A7970]">Reject</button></div></div>}
+            </div>}
+          </article>)}
+          <CoordinatorRequestStatus loading={busy} />
+        </section>
+
+        <aside className="rounded-3xl bg-white border border-[#EAE3D2] shadow-card p-5 space-y-4">
+          <div className="flex justify-between gap-3 items-start"><div><div className="flex items-center gap-2"><CalendarClock size={18} className="text-[#236B45]"/><h2 className="font-bold text-[#1E2B24]">Needs your attention</h2></div><p className="mt-1 text-xs text-[#6A7970]">Persisted household suggestions and upcoming coordination gaps.</p></div><button type="button" onClick={() => void refreshSuggestions()} disabled={scanBusy || !can('use_ai_coordinator')} aria-label="Refresh suggestions" className="inline-flex items-center gap-2 rounded-xl border border-[#DDD5C2] px-3 py-2 text-xs font-bold text-[#236B45] disabled:opacity-50">{scanBusy ? <Loader2 size={16} className="animate-spin"/> : <RefreshCw size={16}/>} Refresh</button></div>
+          {!pendingSuggestions.length ? <div className="rounded-2xl border border-dashed border-[#DDD5C2] bg-[#FAF7EF] p-4 text-center"><p className="text-sm font-semibold text-[#405047]">Nothing needs attention right now.</p><p className="mt-1 text-xs text-[#718076]">Refresh to check for unassigned tasks, events and conflicts.</p></div> : pendingSuggestions.map((suggestion) => {
+            const isHidden = dismissed.includes(`suggestion-${suggestion.id}`);
+            const action = suggestion.proposedAction || (suggestion.relatedEventId ? { type: 'assign_responsibility' as const, title: suggestion.title, eventId: suggestion.relatedEventId, assignedToId: suggestion.recommendedMemberId, date: suggestion.date, startTime: suggestion.startTime, endTime: suggestion.endTime } : { type: 'create_task' as const, title: suggestion.title, assignedToId: suggestion.recommendedMemberId, date: suggestion.date, priority: suggestion.priority || 'Medium' });
+            return <div key={suggestion.id} className={`rounded-2xl border border-[#EAE3D2] bg-[#FDFCF9] p-4 ${isHidden ? 'opacity-50' : ''}`}>
+              <div className="flex justify-between gap-2"><p className="text-sm font-bold text-[#1E2B24]">{suggestion.title}</p><StatusBadge label={suggestion.priority || 'Medium'} tone={suggestion.priority === 'High' ? 'amber' : 'neutral'}/></div>
+              <p className="mt-1 text-xs text-[#536158]">{suggestion.summary}</p>
+              <p className="mt-2 text-[11px] text-[#718076]">{suggestion.date} · {suggestion.startTime}–{suggestion.endTime}{suggestion.recommendedMemberName ? ` · Suggested: ${suggestion.recommendedMemberName}` : ''}</p>
+              {suggestion.relatedEventId && <p className="mt-1 text-[11px] text-[#718076]">Event: {eventName(suggestion.relatedEventId)}</p>}
+              {!!suggestion.reasoning?.length && <p className="mt-2 text-xs text-[#5E6E64]">{suggestion.reasoning[0]}</p>}
+              {!isHidden && can('confirm_ai_suggestion') && <div className="mt-3 flex gap-2"><button type="button" onClick={() => stageApproval(action, `suggestion-${suggestion.id}`, suggestion.id)} className="rounded-lg bg-[#236B45] px-3 py-2 text-xs font-bold text-white">Approve</button><button type="button" onClick={() => stageApproval(action, `suggestion-${suggestion.id}`, suggestion.id)} className="rounded-lg border border-[#DDD5C2] px-3 py-2 text-xs font-bold text-[#405047]">Modify</button><button type="button" onClick={() => void respondToSuggestion(suggestion.id, 'reject')} className="rounded-lg border border-[#DDD5C2] px-3 py-2 text-xs font-bold text-[#6A7970]">Reject</button></div>}
+            </div>;
+          })}
+          {!!upcomingConflicts.length && <div className="rounded-xl bg-[#FCF3D2]/60 p-3"><p className="flex items-center gap-2 text-xs font-bold text-[#785A14]"><AlertTriangle size={15}/> Upcoming conflicts</p>{upcomingConflicts.map((conflict, index) => <p key={index} className="mt-2 text-xs text-[#785A14]">{conflict.title} · {conflict.date}: {conflict.reason}</p>)}</div>}
+          <p className="text-[11px] text-[#829087]">{tasks.length} household task(s) · {pendingSuggestions.length} pending suggestion(s)</p>
+        </aside>
       </div>
 
-      {/* Pending Coordinator Decisions & Live Conflicts Summary */}
-      {(pendingSuggestions.length > 0 || liveConflicts.length > 0) && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {pendingSuggestions.length > 0 && (
-            <section className="rounded-2xl bg-[#E7F2EA] border border-[#C6DFCD] p-4 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#143B26]">
-                  <CalendarClock className="h-4 w-4 text-[#236B45]" />
-                  Pending Coordinator Decisions ({pendingSuggestions.length})
-                </span>
-              </div>
-              {pendingSuggestions.slice(0, 2).map((sug) => {
-                const assignee = members.find((m) => m.id === sug.recommendedMemberId);
-                return (
-                  <div
-                    key={sug.id}
-                    className="rounded-xl bg-white/95 border border-[#D4E6D9] p-3 space-y-2"
-                  >
-                    <p className="text-xs font-semibold text-[#1E2B24]">{sug.summary}</p>
-                    <p className="text-[11px] text-[#5E6E64]">
-                      {sug.date} • {formatTime12h(sug.startTime)} – {formatTime12h(sug.endTime)}
-                    </p>
-                    {can('confirm_ai_suggestion') && (
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => respondToSuggestion(sug.id, 'accept')}
-                          className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-[#236B45] text-white text-[11px] font-bold hover:bg-[#1C5537]"
-                        >
-                          <Check className="h-3 w-3" />
-                          Assign to {assignee?.name || 'Member'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => respondToSuggestion(sug.id, 'reject')}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#FAF7EF] border border-[#DDD5C2] text-[11px] font-semibold text-[#5E6E64]"
-                        >
-                          <X className="h-3 w-3" />
-                          Dismiss
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </section>
-          )}
-
-          {liveConflicts.length > 0 && (
-            <section className="rounded-2xl bg-[#FCF3D2]/60 border border-[#EFE0A5] p-4 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#7D5706]">
-                  <AlertTriangle className="h-4 w-4 text-[#B97B0C]" />
-                  Detected Schedule Conflicts ({liveConflicts.length})
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setActiveNav('calendar')}
-                  className="text-[11px] font-bold text-[#236B45] hover:underline"
-                >
-                  View Calendar →
-                </button>
-              </div>
-              {liveConflicts.slice(0, 2).map((c, idx) => (
-                <div key={idx} className="rounded-xl bg-white/95 border border-[#EFE0A5] p-3">
-                  <p className="text-xs font-bold text-[#1E2B24]">
-                    {c.memberName}: {c.eventTitle} ({c.date})
-                  </p>
-                  <p className="text-[11px] text-[#7D5706] mt-0.5">{c.reason}</p>
-                </div>
-              ))}
-            </section>
-          )}
+      {pending && <div role="dialog" aria-modal="true" aria-labelledby="confirm-title" className="fixed inset-0 z-50 bg-black/35 p-4 grid place-items-center"><div className="w-full max-w-lg rounded-3xl bg-white p-6 shadow-xl space-y-4"><div className="flex justify-between"><div><h2 id="confirm-title" className="text-lg font-bold text-[#1E2B24]">Review before applying</h2><p className="text-xs text-[#6A7970] mt-1">Nothing changes until you confirm below.</p></div><button onClick={() => setPending(null)} aria-label="Close confirmation" className="rounded-lg p-2 hover:bg-[#FAF7EF]"><X size={18}/></button></div>
+        <div className="rounded-2xl bg-[#FAF7EF] p-4"><p className="text-sm font-bold text-[#1E2B24]">{pending.action.title}</p>{pending.action.type === 'reschedule_event' && <p className="mt-1 text-xs text-[#5E6E64]">{eventName(pending.action.eventId)} · {pending.action.date} · {pending.action.startTime}–{pending.action.endTime}</p>}
+          {(pending.action.type === 'assign_responsibility' || pending.action.type === 'create_task' || pending.action.type === 'create_event') && <label className="mt-3 block text-xs font-semibold text-[#405047]">Assigned to<select value={assigneeId} onChange={(event) => setAssigneeId(event.target.value)} className="mt-1 block w-full rounded-xl border border-[#DDD5C2] bg-white p-2.5 text-sm">{assignableAdults.map((member) => <option key={member.id} value={member.id}>{member.name} · {member.role}</option>)}</select></label>}
+          {pending.action.type === 'reschedule_event' && !!pending.alternatives?.length && <label className="mt-3 block text-xs font-semibold text-[#405047]">Choose another valid slot<select value={alternate?.action?.startTime || pending.action.startTime} onChange={(event) => setAlternate(pending.alternatives?.find((choice) => choice.action?.startTime === event.target.value) || null)} className="mt-1 block w-full rounded-xl border border-[#DDD5C2] bg-white p-2.5 text-sm">{pending.alternatives.filter((choice) => choice.action?.type === 'reschedule_event' && choice.availabilityState !== 'Busy').map((choice, index) => <option key={`${choice.action?.startTime}-${index}`} value={choice.action?.startTime}>{choice.action?.date} · {choice.action?.startTime}–{choice.action?.endTime} · {choice.availabilityState}</option>)}</select></label>}
+          {pending.action.type === 'reschedule_event' && <p className="mt-2 text-xs text-[#6A7970]">Availability: {alternate?.availabilityState || 'Review the selected recommendation'}; Unknown means no declared availability and is not treated as free.</p>}
         </div>
-      )}
-
-      {/* Quick Prompt Chips */}
-      <div className="flex flex-wrap gap-2">
-        {EXAMPLE_QUERIES.map((q) => (
-          <button
-            key={q}
-            onClick={() => sendPrompt(q)}
-            className="px-3 py-1.5 rounded-full bg-white border border-[#E5DEC9] text-xs font-medium text-[#2F3E35] hover:border-[#236B45] hover:bg-[#E6F2EA]/50 transition-colors text-left"
-          >
-            {q}
-          </button>
-        ))}
-      </div>
-
-      {/* Conversation Container */}
-      <div className="rounded-3xl bg-white border border-[#EAE3D2] shadow-card flex flex-col h-[540px]">
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
-          {turns.map((turn) => (
-            <div
-              key={turn.id}
-              className={`flex ${turn.role === 'user' ? 'justify-end' : 'justify-start'}`}
-            >
-              <div
-                className={`max-w-[85%] rounded-2xl p-4 ${
-                  turn.role === 'user'
-                    ? 'bg-[#236B45] text-white'
-                    : 'bg-[#FAF7EF] border border-[#EAE3D2] text-[#1E2B24]'
-                }`}
-              >
-                {turn.role === 'assistant' && (
-                  <div className="flex items-center gap-1.5 mb-1.5 text-[11px] font-bold text-[#236B45]">
-                    <Sparkles className="h-3.5 w-3.5" />
-                    GharWise Coordinator
-                  </div>
-                )}
-                <p className="text-sm leading-relaxed">{turn.text}</p>
-
-                {turn.response && (
-                  <div className="mt-3 pt-3 border-t border-[#E5DEC9] space-y-2.5">
-                    <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#415047]">
-                      <BrainCircuit className="h-3.5 w-3.5 text-[#236B45]" />
-                      Deterministic Schedule Reasoning
-                    </div>
-                    <ul className="space-y-1 text-xs text-[#54645B]">
-                      {turn.response.reasoning.map((r, i) => (
-                        <li key={i}>• {r}</li>
-                      ))}
-                    </ul>
-
-                    {turn.response.proposedAction && (
-                      <div className="pt-1 flex flex-wrap items-center gap-2">
-                        {turn.applied ? (
-                          <StatusBadge label="Confirmed & Applied to Household" tone="green" dot />
-                        ) : (
-                          can('confirm_ai_suggestion') && (
-                            <button
-                              onClick={() => handleConfirmAction(turn.id, turn.response!)}
-                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#236B45] text-white text-xs font-bold hover:bg-[#1C5537]"
-                            >
-                              <Check className="h-3.5 w-3.5" />
-                              Confirm &amp; Execute
-                            </button>
-                          )
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-          ))}
-          {loading && (
-            <div className="text-xs font-semibold text-[#236B45] px-2">
-              Checking household schedules and conflict buffers...
-            </div>
-          )}
-        </div>
-
-        {/* Input Bar */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            sendPrompt(input);
-          }}
-          className="p-4 border-t border-[#EFE9D8] bg-[#FDFCF9] rounded-b-3xl flex items-center gap-2.5"
-        >
-          <button
-            type="button"
-            onClick={handleVoiceToggle}
-            className={`p-2.5 rounded-xl border transition-colors ${
-              listening
-                ? 'bg-[#FCEBE7] border-[#D97B48] text-[#B2432F]'
-                : 'bg-white border-[#DDD5C2] text-[#4B5A51] hover:bg-[#FAF7EF]'
-            }`}
-            title="Voice input (Web Speech API / demo transcript fallback)"
-            aria-label="Voice input"
-          >
-            {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-          </button>
-
-          <input
-            type="text"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask about availability, add recurring classes, check bills, or plan an event..."
-            className="flex-1 px-4 py-2.5 rounded-xl border border-[#DDD5C2] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#236B45]/25 focus:border-[#236B45]"
-          />
-
-          <button
-            type="submit"
-            disabled={!input.trim() || loading}
-            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#236B45] text-white text-xs font-bold hover:bg-[#1C5537] disabled:opacity-50"
-          >
-            <Send className="h-4 w-4" />
-            Send
-          </button>
-        </form>
-      </div>
-
-      <p className="text-[11px] text-[#78877D] flex items-center gap-1.5">
-        <Volume2 className="h-3.5 w-3.5" />
-        Voice-ready UI uses browser SpeechRecognition when supported, or inserts a sample voice query if unavailable.
-      </p>
-    </div>
+        <div className="flex justify-end gap-2"><button onClick={() => setPending(null)} className="rounded-xl border border-[#DDD5C2] px-4 py-2 text-sm font-semibold text-[#5E6E64]">Cancel</button><button disabled={busy || !can('confirm_ai_suggestion')} onClick={() => void confirm()} className="rounded-xl bg-[#236B45] px-4 py-2 text-sm font-bold text-white disabled:opacity-50">{busy ? 'Applying…' : 'Confirm and apply'}</button></div>
+      </div></div>}
+    </main>
   );
 };

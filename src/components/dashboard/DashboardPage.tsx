@@ -23,13 +23,13 @@ import { getTodayISO } from '../../data/demoData';
 import {
   detectConflicts,
   eventOccursOnDate,
-  formatTime12h,
   getMemberAvailabilityStatus,
   toMinutes,
 } from '../../services/coordinatorEngine';
 import { MemberAvatar, WarmHomeBannerIllustration } from '../common/Illustrations';
 import { StatusBadge } from '../common/StatusBadge';
 import { formatBillAmount } from '../../utils/formatBillAmount';
+import { formatDateForPreference, formatTimeForPreference } from '../../utils/userPreferences';
 import { AICoordinatorCard } from './AICoordinatorCard';
 import { QuickEventModal, QuickGroceryModal, QuickTaskModal } from './QuickModals';
 
@@ -38,6 +38,7 @@ export const DashboardPage: React.FC = () => {
     authUser,
     currentUser,
     currentHousehold,
+    accountPreferences,
     visibleEvents,
     allHouseholdEvents,
     allHouseholdSchedules,
@@ -62,15 +63,12 @@ export const DashboardPage: React.FC = () => {
   const [groceryModalOpen, setGroceryModalOpen] = useState(false);
 
   const today = getTodayISO();
+  const formatTime12h = (value: string) => formatTimeForPreference(value, accountPreferences.timeFormat);
   const now = new Date();
   const hour = now.getHours();
   const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
   const currentHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-  const formattedDate = now.toLocaleDateString('en-IN', {
-    weekday: 'short',
-    day: 'numeric',
-    month: 'short',
-  });
+  const formattedDate = formatDateForPreference(today, accountPreferences.dateFormat);
 
   const todayEvents = visibleEvents
     .filter((e) => eventOccursOnDate(e, today))
@@ -193,7 +191,7 @@ export const DashboardPage: React.FC = () => {
       <div className="flex items-center justify-between gap-4 rounded-3xl bg-[#FAF7EF] pt-1">
         <div>
           <p className="text-xs font-semibold uppercase tracking-wider text-[#236B45]">
-            {currentHousehold.name} • {now.toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}
+            {currentHousehold.name} • {formattedDate}
           </p>
           <h1 className="text-2xl sm:text-3xl font-extrabold text-[#1E2B24] tracking-tight mt-1">
             {greeting}, {authUser?.name || currentUser?.name}!
@@ -616,7 +614,7 @@ export const DashboardPage: React.FC = () => {
                       <div className="min-w-0">
                         <p className="text-xs font-bold text-[#1E2B24] truncate">{ev.title}</p>
                         <p className="text-[11px] text-[#6A7970]">
-                          {ev.date} • {formatTime12h(ev.startTime)}
+                          {formatDateForPreference(ev.date, accountPreferences.dateFormat)} • {formatTime12h(ev.startTime)}
                         </p>
                       </div>
                       <StatusBadge

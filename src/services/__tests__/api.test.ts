@@ -11,6 +11,8 @@ import {
   apiRequest,
   checkHealth,
   coordinateApi,
+  scanSuggestionsApi,
+  confirmSuggestionApi,
   createEventApi,
   createGroceryApi,
   createHouseholdApi,
@@ -33,6 +35,14 @@ import {
   updateBillApi,
   updateGroceryApi,
   updateScheduleApi,
+  updateEventApi,
+  updateTaskApi,
+  deleteTaskApi,
+  deleteEventApi,
+  markNotificationsReadApi,
+  updateMemberApi,
+  updateProfileApi,
+  updatePreferencesApi,
   uploadFileToS3PresignedUrl,
 } from '../api';
 import { createInitialDemoState } from '../../data/demoData';
@@ -231,6 +241,45 @@ describe('GharWise Centralized API Client & Demo Mode Compatibility', () => {
     expect(mockFetch).toHaveBeenCalledTimes(4);
   });
 
+  it('wires suggestion scan, decisions, and reschedule PATCH endpoints', async () => {
+    vi.stubEnv('VITE_API_BASE_URL', 'https://api.example.test/prod');
+    mockFetchAuthSession.mockResolvedValue({ tokens: { idToken: { toString: () => 'jwt-ai' } } });
+    const mockFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ suggestions: [], created: 0, scannedAt: 'now', suggestion: { id: 's1', status: 'accepted' }, createdTask: null, event: { id: 'e1' }, conflicts: [] }), { status: 200 }));
+    vi.stubGlobal('fetch', mockFetch);
+    await scanSuggestionsApi({ referenceDate: '2026-12-21' }, 'hh-1');
+    await confirmSuggestionApi({ suggestionId: 's1', decision: 'modify', assignedToId: 'm2' }, 'hh-1');
+    await updateEventApi('e1', { date: '2026-12-22', startTime: '10:00', endTime: '11:00' }, 'hh-1');
+    await updateTaskApi('task-1', { status: 'Completed' }, 'hh-1');
+    expect(mockFetch.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+      ['https://api.example.test/prod/api/ai/suggestions/scan', 'POST'],
+      ['https://api.example.test/prod/api/suggestions/confirm', 'POST'],
+      ['https://api.example.test/prod/api/events/e1', 'PATCH'],
+      ['https://api.example.test/prod/api/tasks/task-1', 'PATCH'],
+    ]);
+  });
+
+  it('uses DELETE on the existing task resource', async () => {
+    vi.stubEnv('VITE_API_BASE_URL', 'https://api.example.test/prod');
+    mockFetchAuthSession.mockResolvedValue({ tokens: { idToken: { toString: () => 'jwt-task-delete' } } });
+    const mockFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ deleted: true, taskId: 'task-2' }), { status: 200 }));
+    vi.stubGlobal('fetch', mockFetch);
+    const result = await deleteTaskApi('task-2', 'hh-1');
+    expect(result).toEqual({ deleted: true, taskId: 'task-2' });
+    expect(mockFetch.mock.calls[0][0]).toBe('https://api.example.test/prod/api/tasks/task-2');
+    expect(mockFetch.mock.calls[0][1].method).toBe('DELETE');
+  });
+
+  it('surfaces task status authorization, missing-task, validation and network errors', async () => {
+    vi.stubEnv('VITE_API_BASE_URL', 'https://api.example.test/prod');
+    mockFetchAuthSession.mockResolvedValue({ tokens: { idToken: { toString: () => 'jwt-task' } } });
+    for (const status of [400, 403, 404]) {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: `Task API ${status}` }), { status })));
+      await expect(updateTaskApi('task-1', { status: 'Completed' })).rejects.toMatchObject({ status, message: `Task API ${status}` });
+    }
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
+    await expect(updateTaskApi('task-1', { status: 'Completed' })).rejects.toMatchObject({ status: 0, code: 'NETWORK' });
+  });
+
   it('wires personal schedule CRUD endpoints with Cognito Bearer token', async () => {
     vi.stubEnv('VITE_API_BASE_URL', 'https://api.example.test/prod');
     mockFetchAuthSession.mockResolvedValue({
@@ -397,5 +446,29 @@ describe('GharWise Centralized API Client & Demo Mode Compatibility', () => {
     );
     expect(mockFetch.mock.calls[5][1].method).toBe('PATCH');
     expect(mockFetch.mock.calls[6][1].method).toBe('DELETE');
+  });
+
+  it('uses server APIs for family roles, profile, preferences, event deletion and notifications', async () => {
+    vi.stubEnv('VITE_USE_API', 'true');
+    vi.stubEnv('VITE_API_BASE_URL', 'https://api.example.test');
+    mockFetchAuthSession.mockResolvedValue({ tokens: { idToken: { toString: () => 'jwt-token' } } });
+    const mockFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ member: { id: 'mem-1' }, deleted: true, updated: 1 }), { status: 200 }));
+    vi.stubGlobal('fetch', mockFetch);
+
+    await updateMemberApi('mem-2', { role: 'Parent' }, 'hh-1');
+    await updateMemberApi('mem-2', { scheduleVisibility: 'private' }, 'hh-1');
+    await updateProfileApi('New Name', 'hh-1');
+    await updatePreferencesApi({ dateFormat: 'YYYY-MM-DD', timeFormat: '24h', notifications: { taskAssignments: true, calendarUpdates: true, reminders: false } }, 'hh-1');
+    await deleteEventApi('evt-1', 'hh-1');
+    await markNotificationsReadApi('hh-1');
+
+    expect(mockFetch).toHaveBeenCalledTimes(6);
+    expect(mockFetch.mock.calls.map((call) => new URL(String(call[0])).pathname)).toEqual([
+      '/api/members/mem-2', '/api/members/mem-2', '/api/profile',
+      '/api/profile/preferences', '/api/events/evt-1', '/api/notifications/read',
+    ]);
+    expect(mockFetch.mock.calls[0][1].method).toBe('PATCH');
+    expect(mockFetch.mock.calls[4][1].method).toBe('DELETE');
+    expect(mockFetch.mock.calls[5][1].method).toBe('POST');
   });
 });

@@ -2,7 +2,7 @@
 
 > **"A more organised, happier home."**
 
-GharWise is an intelligent household coordination platform built with **React + TypeScript + Tailwind CSS + Recharts** on the frontend and an **AWS-ready Python backend** (`Lambda`, `API Gateway`, `DynamoDB`, `S3`, `Cognito`, `Bedrock`, `EventBridge`, `SNS`).
+GharWise is an intelligent household coordination platform built with **React + TypeScript + Tailwind CSS + Recharts** on the frontend and an **AWS-ready Python backend** (`Lambda`, `API Gateway`, `DynamoDB`, `S3`, `Cognito`, Gemini API, EventBridge, and SNS). Amazon Bedrock remains an optional provider.
 
 When AWS credentials are unavailable, GharWise runs cleanly in **clearly labeled Demo Mode** with realistic household data, deterministic scheduling & conflict detection, and local persistence.
 
@@ -12,7 +12,7 @@ When AWS credentials are unavailable, GharWise runs cleanly in **clearly labeled
 
 1. **AI Family Coordinator (Central Intelligence)**
    - Understands natural-language instructions (e.g., *"Mom has work until 8 PM. Aarav has swimming at 5:30 PM. Dad is free after 5."*).
-   - Uses **Amazon Bedrock** (`converse` API) when `GHARWISE_MODE=aws`, paired with a **deterministic backend validator** that checks individual schedules, role eligibility, and 15-minute travel buffers.
+   - Uses **Google Gemini** for intent extraction when `LLM_PROVIDER=gemini`; set `LLM_PROVIDER=bedrock` to opt into the preserved Bedrock provider. Deterministic backend logic validates availability, permissions, conflicts, and workload before any recommendation is proposed.
    - **Never assumes consent**: every recommendation presents reasoning and waits for explicit family confirmation (`Accept`, `Modify`, `Reject`).
 
 2. **Household Isolation & Role-Based Permissions**
@@ -82,6 +82,8 @@ python -m backend.local_server
 
 This runs the FastAPI server on `http://localhost:8000` (which Vite proxies under `/api`).
 
+For Gemini-backed coordinator requests, configure `GEMINI_API_KEY` in your local `.env` or shell environment. Keep `.env` private; `.env.example` contains placeholders only. The key is read by the Python backend and must not be placed in any `VITE_*` variable.
+
 ---
 
 ## Configuring Gmail & WhatsApp Integrations
@@ -135,24 +137,8 @@ python -m pytest backend/tests
 
 ---
 
-## AWS Deployment (SAM)
+## Existing AWS Lambda package
 
-1. Ensure the **AWS CLI** and **AWS SAM CLI** are installed and configured (`aws configure`).
-2. Review `.env.example` and enable the Bedrock model ID in your target region (`ap-south-1` or `us-east-1`).
-3. Deploy the serverless stack:
+`infra/template.yaml` is a full SAM stack template that creates resources. It is **not** the update path for the existing `gharwise-api` Lambda. For an existing deployment, build and inspect `gharwise-lambda.zip` first, then update only the existing function code with an explicitly approved AWS CLI command. Do not run `sam deploy` for an update-only release.
 
-```bash
-sam build --template-file infra/template.yaml
-sam deploy --guided
-```
-
-4. Populate the SAM outputs (`ApiEndpoint`, `CognitoUserPoolId`, `CognitoClientId`) into your frontend `.env`:
-
-```env
-VITE_API_BASE_URL=https://<api-id>.execute-api.<region>.amazonaws.com/prod
-VITE_APP_MODE=aws
-VITE_COGNITO_USER_POOL_ID=<user-pool-id>
-VITE_COGNITO_CLIENT_ID=<client-id>
-```
-
-5. Build and host the static frontend (`npm run build` → `dist/`) on Amazon S3 + CloudFront or AWS Amplify.
+The Lambda package targets Python 3.12 on Linux x86_64 and contains the `backend.lambda_handler.lambda_handler` handler plus its runtime dependencies. Required Lambda configuration includes `GHARWISE_MODE=aws`, `AWS_REGION`, `DYNAMODB_TABLE_NAME`, `S3_DOCUMENTS_BUCKET`, `LLM_PROVIDER=gemini`, `LLM_MODEL=gemini-3.5-flash-lite`, and `GEMINI_API_KEY`. Configure CORS and existing integration identifiers as appropriate for the current resources. AWS credentials are provided through the function execution role, not environment variables.

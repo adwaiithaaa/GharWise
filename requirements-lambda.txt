@@ -1,5 +1,10 @@
+# Runtime dependencies for backend.lambda_handler (Python 3.12, Linux x86_64).
+# Install with pip --platform manylinux2014_x86_64 --python-version 3.12
+# --implementation cp --abi cp312 --only-binary=:all: --target lambda-package.
 boto3>=1.35.0
+google-genai>=1.0.0
 pypdf>=5.0.0
+pypdfium2>=4.30.0
 pillow>=10.0.0
 pytesseract>=0.3.13
 pdf2image>=1.17.0

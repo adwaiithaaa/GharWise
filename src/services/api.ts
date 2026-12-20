@@ -2,6 +2,7 @@ import { fetchAuthSession } from 'aws-amplify/auth';
 import {
   AISuggestion,
   AppNotification,
+  AccountPreferences,
   BillDocument,
   BillsBreakdown,
   CalendarEvent,
@@ -236,6 +237,51 @@ export function joinHouseholdApi(payload: {
   });
 }
 
+export function previewHouseholdInviteApi(inviteCode: string): Promise<{
+  householdName: string;
+  householdId: string;
+  inviteCode: string;
+  expiresAt?: string | null;
+}> {
+  return apiRequest('/api/households/invitations/preview', {
+    method: 'POST', body: { inviteCode: inviteCode.trim().toUpperCase() },
+  });
+}
+
+export function regenerateHouseholdInviteApi(
+  householdId?: string | null
+): Promise<{ household: Household }> {
+  return apiRequest('/api/households/invitation-code/regenerate', {
+    method: 'POST', householdId,
+  });
+}
+
+export function updateMemberApi(
+  memberId: string,
+  updates: { role?: HouseholdRole; scheduleVisibility?: HouseholdMember['scheduleVisibility'] },
+  householdId?: string | null
+): Promise<{ member: HouseholdMember }> {
+  return apiRequest(`/api/members/${encodeURIComponent(memberId)}`, {
+    method: 'PATCH', body: updates, householdId,
+  });
+}
+
+export function updateProfileApi(
+  displayName: string,
+  householdId?: string | null
+): Promise<{ member: HouseholdMember }> {
+  return apiRequest('/api/profile', { method: 'PATCH', body: { displayName }, householdId });
+}
+
+export function updatePreferencesApi(
+  preferences: AccountPreferences,
+  householdId?: string | null
+): Promise<{ member: HouseholdMember }> {
+  return apiRequest('/api/profile/preferences', {
+    method: 'PATCH', body: { preferences }, householdId,
+  });
+}
+
 export function fetchWorkspace(householdId?: string | null): Promise<WorkspaceResponse> {
   return apiRequest<WorkspaceResponse>('/api/workspace', {
     householdId,
@@ -254,6 +300,17 @@ export function coordinateApi(
   });
 }
 
+export function scanSuggestionsApi(
+  payload: { referenceDate?: string; horizonDays?: number },
+  householdId?: string | null
+): Promise<{ suggestions: AISuggestion[]; created: number; scannedAt: string }> {
+  return apiRequest('/api/ai/suggestions/scan', {
+    method: 'POST',
+    body: payload,
+    householdId,
+  });
+}
+
 export function confirmSuggestionApi(
   payload: {
     suggestionId: string;
@@ -261,7 +318,11 @@ export function confirmSuggestionApi(
     assignedToId?: string;
   },
   householdId?: string | null
-): Promise<{ suggestion: AISuggestion; createdTask: HouseholdTask | null }> {
+): Promise<{
+  suggestion: AISuggestion;
+  createdTask: HouseholdTask | null;
+  updatedEvent?: CalendarEvent | null;
+}> {
   return apiRequest('/api/suggestions/confirm', {
     method: 'POST',
     body: payload,
@@ -287,6 +348,51 @@ export function createTaskApi(
   return apiRequest('/api/tasks', {
     method: 'POST',
     body: payload,
+    householdId,
+  });
+}
+
+export function updateEventApi(
+  eventId: string,
+  payload: Partial<Omit<CalendarEvent, 'id' | 'householdId'>>,
+  householdId?: string | null
+): Promise<{ event: CalendarEvent; conflicts: ConflictInfo[] }> {
+  return apiRequest(`/api/events/${encodeURIComponent(eventId)}`, {
+    method: 'PATCH',
+    body: payload,
+    householdId,
+  });
+}
+
+export function deleteEventApi(
+  eventId: string,
+  householdId?: string | null
+): Promise<{ deleted: boolean; eventId: string }> {
+  return apiRequest(`/api/events/${encodeURIComponent(eventId)}`, { method: 'DELETE', householdId });
+}
+
+export function markNotificationsReadApi(householdId?: string | null): Promise<{ updated: number }> {
+  return apiRequest('/api/notifications/read', { method: 'POST', householdId });
+}
+
+export function updateTaskApi(
+  taskId: string,
+  payload: Partial<Omit<HouseholdTask, 'id' | 'householdId' | 'createdById'>>,
+  householdId?: string | null
+): Promise<{ task: HouseholdTask }> {
+  return apiRequest(`/api/tasks/${encodeURIComponent(taskId)}`, {
+    method: 'PATCH',
+    body: payload,
+    householdId,
+  });
+}
+
+export function deleteTaskApi(
+  taskId: string,
+  householdId?: string | null
+): Promise<{ deleted: boolean; taskId: string }> {
+  return apiRequest(`/api/tasks/${encodeURIComponent(taskId)}`, {
+    method: 'DELETE',
     householdId,
   });
 }

@@ -24,6 +24,7 @@ export const AICoordinatorCard: React.FC<{
     suggestions,
     members,
     respondToSuggestion,
+    scanCoordinatorSuggestions,
     askCoordinator,
     commitCoordinatorAction,
     setActiveNav,
@@ -36,6 +37,7 @@ export const AICoordinatorCard: React.FC<{
   const [quickPrompt, setQuickPrompt] = useState('');
   const [liveResponse, setLiveResponse] = useState<CoordinatorActionResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [scanLoading, setScanLoading] = useState(false);
 
   const pendingSuggestions = suggestions.filter((s) => s.status === 'pending');
   const pendingSuggestion = pendingSuggestions[0];
@@ -106,6 +108,14 @@ export const AICoordinatorCard: React.FC<{
           >
             Open AI Coordinator
             <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={scanLoading || !can('use_ai_coordinator')}
+            onClick={async () => { setScanLoading(true); try { await scanCoordinatorSuggestions(); } finally { setScanLoading(false); } }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-[#C6DFCD] text-xs font-bold text-[#1D5C3B] disabled:opacity-50"
+          >
+            {scanLoading ? 'Refreshing…' : 'Refresh attention'}
           </button>
         </div>
 
@@ -256,7 +266,7 @@ export const AICoordinatorCard: React.FC<{
             <div className="flex items-start justify-between gap-3">
               <div>
                 <span className="text-[10px] font-bold uppercase tracking-wider text-[#236B45]">
-                  Structured Output ({liveResponse.engine === 'amazon-bedrock' ? 'Amazon Bedrock' : 'Deterministic Engine'})
+                  Structured Output ({liveResponse.engine === 'google-gemini' ? 'Gemini + schedule checks' : liveResponse.engine === 'amazon-bedrock' ? 'Amazon Bedrock' : 'Deterministic Engine'})
                 </span>
                 <p className="text-sm font-semibold text-[#1E2B24] mt-0.5">{liveResponse.reply}</p>
               </div>

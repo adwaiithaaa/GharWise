@@ -9,6 +9,7 @@ import {
   signInWithRedirect,
   signOut,
   signUp,
+  updateUserAttributes,
 } from 'aws-amplify/auth';
 import { Hub } from 'aws-amplify/utils';
 import { isCognitoConfigured } from '../config/cognito';
@@ -54,6 +55,7 @@ interface AuthContextValue {
   resendVerificationCode: (email: string) => Promise<AuthActionResult>;
   logout: () => Promise<void>;
   refreshSession: () => Promise<void>;
+  updateDisplayName: (name: string) => Promise<AuthActionResult>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -325,6 +327,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     await loadAuthenticatedUser(authStatus === 'authenticated');
   }, [authStatus, loadAuthenticatedUser]);
 
+  const updateDisplayName = async (name: string): Promise<AuthActionResult> => {
+    const trimmedName = name.trim();
+    if (!trimmedName || trimmedName.length > 80) {
+      return { ok: false, error: 'Name must be 1 to 80 characters.' };
+    }
+    try {
+      await updateUserAttributes({ userAttributes: { name: trimmedName } });
+      await loadAuthenticatedUser(true);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: formatAuthError(err) };
+    }
+  };
+
   return (
     <AuthContext.Provider
       value={{
@@ -341,6 +357,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         resendVerificationCode,
         logout,
         refreshSession,
+        updateDisplayName,
       }}
     >
       {children}

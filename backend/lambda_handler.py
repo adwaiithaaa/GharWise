@@ -2,8 +2,9 @@
 
 import json
 import logging
+import secrets
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from .config import load_config
@@ -11,8 +12,11 @@ from .coordinator import (
     build_household_availability_overview,
     coordinate_natural_language,
     detect_conflicts,
+    validate_event_update_payload,
     validate_grocery_payload,
     validate_schedule_payload,
+    validate_task_update_payload,
+    scan_household_for_suggestions,
 )
 from .integrations import (
     BillIntegrationError,
@@ -30,10 +34,11 @@ from .permissions import (
     PermissionError,
     filter_event_for_viewer,
     filter_schedule_for_viewer,
+    has_permission,
     require_household_member,
     require_permission,
 )
-from .repository import DuplicateMembershipError, HouseholdRepository
+from .repository import HouseholdRepository
 
 logger = logging.getLogger("gharwise.lambda")
 
@@ -131,17 +136,16 @@ def _resolve_household_id(user_id: str, requested_household_id: Optional[str]) -
     if not _CONFIG.is_aws_enabled:
         return requested_household_id or "hh-sharma"
 
-    memberships = _REPO.get_user_memberships(user_id)
-    member_household_ids = {m.get("householdId") for m in memberships if m.get("householdId")}
-
     if requested_household_id:
-        if requested_household_id not in member_household_ids:
+        member = _REPO.get_household_member_by_sub(requested_household_id, user_id)
+        if not member:
             raise PermissionError(
                 "Access denied: user does not belong to this household.",
                 status_code=403,
             )
         return requested_household_id
 
+    memberships = _REPO.get_user_memberships(user_id)
     if len(memberships) == 0:
         raise PermissionError(
             "No household membership found for this user. Create or join a household first.",
@@ -201,13 +205,27 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
             memberships = _REPO.get_user_memberships(user_id)
             return _response(200, {"memberships": memberships}, event)
 
+        if method == "POST" and path == "/api/households/invitations/preview":
+            invite_code = str(body.get("inviteCode") or "").strip().upper()
+            if not invite_code or len(invite_code) > 64:
+                return _response(400, {"error": "Enter a valid household invitation code."}, event)
+            household = _REPO.find_household_by_invite(invite_code)
+            if not household:
+                return _response(404, {"error": "This invitation code is invalid, expired, or revoked."}, event)
+            return _response(200, {
+                "householdName": household["name"],
+                "householdId": household["id"],
+                "inviteCode": invite_code,
+                "expiresAt": household.get("inviteCodeExpiresAt"),
+            }, event)
+
         # Create household route (uses verified Cognito subject & claims in AWS mode)
         if method == "POST" and path == "/api/households":
             hh_name = (body.get("name") or "").strip() or "My Household"
-            hh_id = f"hh-{uuid.uuid4().hex[:8]}"
-            prefix = "".join(ch for ch in hh_name.upper() if ch.isalnum())[:6] or "HOME"
-            invite_code = f"{prefix}-{uuid.uuid4().hex[:4].upper()}"
+            hh_id = f"hh-{uuid.uuid4().hex}"
+            invite_code = secrets.token_hex(16).upper()
             now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            invite_expires_at = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat().replace("+00:00", "Z")
 
             founder_name = (
                 (auth["name"] or (body.get("founderName") or "").strip() or "Admin")
@@ -224,6 +242,8 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
                 "id": hh_id,
                 "name": hh_name,
                 "inviteCode": invite_code,
+                "inviteCodeExpiresAt": invite_expires_at,
+                "inviteCodeStatus": "active",
                 "createdAt": now_iso,
                 "timezone": "Asia/Kolkata",
                 "currency": "INR",
@@ -252,10 +272,17 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
 
             hh = _REPO.find_household_by_invite(invite_code)
             if not hh:
-                return _response(404, {"error": "Invalid household invitation code."}, event)
+                return _response(404, {"error": "This invitation code is invalid, expired, or revoked."}, event)
+
+            existing_member = _REPO.get_household_member_by_sub(hh["id"], user_id)
+            if existing_member:
+                return _response(200, {"household": hh, "member": existing_member, "alreadyMember": True}, event)
 
             requested_role = body.get("role", "Member")
-            safe_role = requested_role if requested_role in _ALLOWED_JOIN_ROLES else "Member"
+            # AWS membership starts at Member. Elevated roles are granted later by an Admin.
+            safe_role = "Member" if _CONFIG.is_aws_enabled else (
+                requested_role if requested_role in _ALLOWED_JOIN_ROLES else "Member"
+            )
             member_name = (
                 (auth["name"] or (body.get("name") or "").strip() or "Family Member")
                 if _CONFIG.is_aws_enabled
@@ -267,8 +294,11 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
                 else (body.get("email") or auth["email"] or "")
             )
 
+            deterministic_member_id = "mem-" + uuid.uuid5(
+                uuid.NAMESPACE_URL, f"gharwise:{hh['id']}:{user_id}"
+            ).hex
             member = {
-                "id": f"mem-{uuid.uuid4().hex[:8]}",
+                "id": deterministic_member_id,
                 "householdId": hh["id"],
                 "cognitoSub": user_id,
                 "name": member_name,
@@ -280,12 +310,8 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
                 "scheduleVisibility": "full",
                 "statusNote": "Joined household",
             }
-            try:
-                _REPO.join_household_member(hh["id"], member)
-            except DuplicateMembershipError as dup_err:
-                return _response(409, {"error": str(dup_err)}, event)
-
-            return _response(201, {"household": hh, "member": member}, event)
+            joined_member = _REPO.join_household_member(hh["id"], member)
+            return _response(201, {"household": hh, "member": joined_member, "alreadyMember": joined_member["id"] != member["id"]}, event)
 
         # All remaining routes require verified membership in the target household
         household_id = _resolve_household_id(user_id, requested_household_id)
@@ -301,6 +327,14 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
         )
         members_by_id = {m["id"]: m for m in bundle["members"]}
 
+        if method == "POST" and path == "/api/households/invitation-code/regenerate":
+            require_permission(viewer, "manage_household")
+            now = datetime.now(timezone.utc)
+            invite_code = secrets.token_hex(16).upper()
+            expires_at = (now + timedelta(days=30)).isoformat().replace("+00:00", "Z")
+            updated_household = _REPO.regenerate_household_invite(household_id, invite_code, expires_at)
+            return _response(200, {"household": updated_household}, event)
+
         if method == "GET" and path == "/api/workspace":
             visible_events = []
             for ev in bundle["events"]:
@@ -314,9 +348,94 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
                     visible_schedules.append(filtered_sched)
             bundle["events"] = visible_events
             bundle["personalSchedules"] = visible_schedules
+            bundle["notifications"] = [
+                {**notification, "read": viewer["id"] in notification.get("readBy", [])}
+                if isinstance(notification.get("readBy"), list)
+                else notification
+                for notification in bundle.get("notifications", [])
+            ]
             bundle["currentMember"] = viewer
             bundle["mode"] = "aws" if _CONFIG.is_aws_enabled else "demo"
             return _response(200, bundle, event)
+
+        if method == "PATCH" and path == "/api/profile":
+            display_name = str(body.get("displayName") or "").strip()
+            if not display_name or len(display_name) > 80:
+                return _response(400, {"error": "Display name must be 1 to 80 characters."}, event)
+            updated_member = dict(viewer)
+            updated_member["name"] = display_name
+            updated_member["displayName"] = display_name
+            updated_member["updatedAt"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            _REPO.put_entity("members", updated_member, "MEMBER")
+            return _response(200, {"member": updated_member}, event)
+
+        if method == "POST" and path == "/api/notifications/read":
+            updated_count = 0
+            for notification in bundle.get("notifications", []):
+                read_by = list(notification.get("readBy") or [])
+                if viewer["id"] not in read_by:
+                    read_by.append(viewer["id"])
+                    updated = {**notification, "readBy": read_by}
+                    _REPO.put_entity("notifications", updated, "NOTIFICATION")
+                    updated_count += 1
+            return _response(200, {"updated": updated_count}, event)
+
+        if method == "PATCH" and path == "/api/profile/preferences":
+            preferences = body.get("preferences")
+            if not isinstance(preferences, dict):
+                return _response(400, {"error": "Preferences must be an object."}, event)
+            date_format = preferences.get("dateFormat", "DD/MM/YYYY")
+            time_format = preferences.get("timeFormat", "12h")
+            notifications = preferences.get("notifications", {})
+            if date_format not in {"DD/MM/YYYY", "MM/DD/YYYY", "YYYY-MM-DD"}:
+                return _response(400, {"error": "Invalid date format."}, event)
+            if time_format not in {"12h", "24h"}:
+                return _response(400, {"error": "Invalid time format."}, event)
+            allowed_notifications = {"taskAssignments", "calendarUpdates", "reminders"}
+            if not isinstance(notifications, dict) or any(
+                key not in allowed_notifications or not isinstance(value, bool)
+                for key, value in notifications.items()
+            ):
+                return _response(400, {"error": "Invalid notification preferences."}, event)
+            updated_member = dict(viewer)
+            updated_member["preferences"] = {
+                "dateFormat": date_format,
+                "timeFormat": time_format,
+                "notifications": {key: bool(notifications.get(key, True)) for key in allowed_notifications},
+            }
+            _REPO.put_entity("members", updated_member, "MEMBER")
+            return _response(200, {"member": updated_member}, event)
+
+        if path.startswith("/api/members/") and method == "PATCH":
+            member_id = path.split("/api/members/", 1)[1].strip("/")
+            if not member_id or "/" in member_id:
+                return _response(404, {"error": "Household member not found."}, event)
+            target = members_by_id.get(member_id)
+            if target is None:
+                return _response(404, {"error": "Household member not found."}, event)
+            updated_member = dict(target)
+            if "role" in body:
+                if not has_permission(viewer.get("role", ""), "manage_roles"):
+                    return _response(403, {"error": "Only an Admin can change household roles."}, event)
+                new_role = body.get("role")
+                if new_role not in {"Admin", "Parent", "Member", "Child"}:
+                    return _response(400, {"error": "Invalid household role."}, event)
+                if target.get("role") == "Admin" and new_role != "Admin":
+                    admin_count = sum(1 for member in bundle["members"] if member.get("role") == "Admin")
+                    if admin_count <= 1:
+                        return _response(409, {"error": "The household must keep at least one Admin."}, event)
+                updated_member["role"] = new_role
+            if "scheduleVisibility" in body:
+                if member_id != viewer["id"] and not has_permission(viewer.get("role", ""), "manage_roles"):
+                    return _response(403, {"error": "You can only change your own schedule visibility."}, event)
+                visibility = body.get("scheduleVisibility")
+                if visibility not in {"full", "busy_only", "parents_only", "private"}:
+                    return _response(400, {"error": "Invalid schedule visibility."}, event)
+                updated_member["scheduleVisibility"] = visibility
+            if not ({"role", "scheduleVisibility"} & set(body)):
+                return _response(400, {"error": "No supported member fields were provided."}, event)
+            _REPO.put_entity("members", updated_member, "MEMBER")
+            return _response(200, {"member": updated_member}, event)
 
         if method == "GET" and path == "/api/schedules":
             query_params = event.get("queryStringParameters") or {}
@@ -469,8 +588,73 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
             if not instruction:
                 return _response(400, {"error": "Instruction text is required."}, event)
             ref_date = body.get("referenceDate") or datetime.now().strftime("%Y-%m-%d")
-            result = coordinate_natural_language(instruction, bundle, ref_date, _CONFIG)
+            coord_bundle = dict(bundle)
+            coord_bundle["events"] = [
+                filtered
+                for filtered in (
+                    filter_event_for_viewer(e, viewer, members_by_id)
+                    for e in bundle.get("events", [])
+                )
+                if filtered is not None
+            ]
+            coord_bundle["personalSchedules"] = [
+                filtered
+                for filtered in (
+                    filter_schedule_for_viewer(s, viewer, members_by_id)
+                    for s in bundle.get("personalSchedules", [])
+                )
+                if filtered is not None
+            ]
+            result = coordinate_natural_language(instruction, coord_bundle, ref_date, _CONFIG)
             return _response(200, result, event)
+
+        if method == "POST" and path == "/api/ai/suggestions/scan":
+            require_permission(viewer, "use_ai_coordinator")
+            try:
+                horizon_days = int(body.get("horizonDays") or 14)
+            except (TypeError, ValueError):
+                horizon_days = 14
+            horizon_days = max(1, min(30, horizon_days))
+            ref_date = body.get("referenceDate") or datetime.now().strftime("%Y-%m-%d")
+
+            members_by_id_scan = {m["id"]: m for m in bundle["members"]}
+            visible_events = [
+                filtered
+                for filtered in (
+                    filter_event_for_viewer(e, viewer, members_by_id_scan)
+                    for e in bundle.get("events", [])
+                )
+                if filtered is not None
+            ]
+            visible_schedules = [
+                filtered
+                for filtered in (
+                    filter_schedule_for_viewer(s, viewer, members_by_id_scan)
+                    for s in bundle.get("personalSchedules", [])
+                )
+                if filtered is not None
+            ]
+            new_suggestions = scan_household_for_suggestions(
+                bundle["members"],
+                visible_events,
+                bundle.get("tasks", []),
+                visible_schedules,
+                bundle.get("suggestions", []),
+                ref_date,
+                household_id=household_id,
+                horizon_days=horizon_days,
+            )
+            for sug in new_suggestions:
+                _REPO.put_entity("suggestions", sug, "SUGGESTION")
+            return _response(
+                200,
+                {
+                    "suggestions": new_suggestions,
+                    "created": len(new_suggestions),
+                    "scannedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                },
+                event,
+            )
 
         if method == "POST" and path == "/api/suggestions/confirm":
             require_permission(viewer, "confirm_ai_suggestion")
@@ -480,8 +664,17 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
             sug = next((s for s in bundle["suggestions"] if s["id"] == sug_id), None)
             if not sug:
                 return _response(404, {"error": "Suggestion not found."}, event)
-            sug["status"] = "accepted" if decision in ("accept", "modify") else "rejected"
             assignee_id = override_member_id or sug["recommendedMemberId"]
+            if decision in ("accept", "modify") and assignee_id not in members_by_id:
+                return _response(400, {"error": "Assignee does not belong to this household."}, event)
+            if decision in ("accept", "modify") and assignee_id != viewer["id"]:
+                if not has_permission(viewer["role"], "assign_any_task"):
+                    return _response(403, {"error": "Access denied: you cannot reassign this suggestion."}, event)
+            if decision in ("accept", "modify") and sug.get("relatedEventId"):
+                related_for_auth = next((e for e in bundle.get("events", []) if e.get("id") == sug["relatedEventId"]), None)
+                if related_for_auth and not has_permission(viewer["role"], "edit_any_event"):
+                    return _response(403, {"error": "Access denied: you cannot reassign this event."}, event)
+            sug["status"] = "accepted" if decision in ("accept", "modify") else "rejected"
             _REPO.put_entity("suggestions", sug, "SUGGESTION")
 
             created_task = None
@@ -513,7 +706,25 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
                 _REPO.put_entity("notifications", notif, "NOTIFICATION")
                 dispatch_notification(household_id, notif["title"], notif["message"], "SNS", _CONFIG)
 
-            return _response(200, {"suggestion": sug, "createdTask": created_task}, event)
+            updated_event = None
+            if decision in ("accept", "modify") and sug.get("relatedEventId"):
+                related = next(
+                    (e for e in bundle.get("events", []) if e.get("id") == sug["relatedEventId"]),
+                    None,
+                )
+                if related is not None:
+                    related = dict(related)
+                    related["assignedToId"] = assignee_id
+                    if related.get("status") == "Needs Driver":
+                        related["status"] = "Confirmed"
+                    _REPO.put_entity("events", related, "EVENT")
+                    updated_event = related
+
+            return _response(
+                200,
+                {"suggestion": sug, "createdTask": created_task, "updatedEvent": updated_event},
+                event,
+            )
 
         if method == "POST" and path == "/api/events":
             require_permission(viewer, "create_event")
@@ -547,6 +758,105 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
             _REPO.put_entity("events", new_event, "EVENT")
             return _response(201, {"event": new_event, "conflicts": conflicts}, event)
 
+        if path.startswith("/api/events/") and method in ("PATCH", "PUT", "DELETE"):
+            event_id = path.split("/api/events/", 1)[1].strip("/")
+            if not event_id or "/" in event_id:
+                return _response(404, {"error": "Calendar event not found."}, event)
+            existing_event = next(
+                (e for e in bundle.get("events", []) if e.get("id") == event_id),
+                None,
+            )
+            if not existing_event:
+                return _response(404, {"error": "Calendar event not found in household."}, event)
+
+            if method == "DELETE":
+                is_owner = existing_event.get("memberId") == viewer["id"] or existing_event.get("assignedToId") == viewer["id"]
+                if not (has_permission(viewer.get("role", ""), "delete_any_event") or (is_owner and has_permission(viewer.get("role", ""), "create_event"))):
+                    return _response(403, {"error": "Access denied: you do not have permission to delete this event."}, event)
+                if not _REPO.delete_entity("events", household_id, event_id, "EVENT"):
+                    return _response(404, {"error": "Calendar event not found in household."}, event)
+                return _response(200, {"deleted": True, "eventId": event_id}, event)
+
+            viewer_role = viewer.get("role", "")
+            is_event_owner = (
+                existing_event.get("memberId") == viewer["id"]
+                or existing_event.get("assignedToId") == viewer["id"]
+            )
+            can_edit_any = has_permission(viewer_role, "edit_any_event")
+            can_create_events = has_permission(viewer_role, "create_event")
+            if not (can_edit_any or (can_create_events and is_event_owner)):
+                return _response(
+                    403,
+                    {"error": "Access denied: you do not have permission to modify this event."},
+                    event,
+                )
+
+            reassignment_keys = {"memberId", "assignedToId"}
+            if reassignment_keys.intersection(body.keys()) and not can_edit_any:
+                return _response(
+                    403,
+                    {"error": "Access denied: only Admin or Parent roles can reassign event ownership."},
+                    event,
+                )
+
+            merged_event, err = validate_event_update_payload(
+                existing_event, body, bundle["members"]
+            )
+            if err or not merged_event:
+                return _response(400, {"error": err or "Invalid event update data."}, event)
+
+            conflicts = []
+            schedule_fields = {"memberId", "assignedToId", "date", "startTime", "endTime"}
+            if schedule_fields.intersection(body.keys()):
+                visible_events = [
+                    filtered
+                    for filtered in (
+                        filter_event_for_viewer(e, viewer, members_by_id)
+                        for e in bundle.get("events", [])
+                    )
+                    if filtered is not None
+                ]
+                visible_schedules = [
+                    filtered
+                    for filtered in (
+                        filter_schedule_for_viewer(s, viewer, members_by_id)
+                        for s in bundle.get("personalSchedules", [])
+                    )
+                    if filtered is not None
+                ]
+                conflict_member_ids = {
+                    mid
+                    for mid in (merged_event.get("memberId"), merged_event.get("assignedToId"))
+                    if mid
+                }
+                deduped: Dict[str, Dict[str, Any]] = {}
+                for mid in conflict_member_ids:
+                    for c in detect_conflicts(
+                        visible_events,
+                        mid,
+                        merged_event["date"],
+                        merged_event["startTime"],
+                        merged_event["endTime"],
+                        personal_schedules=visible_schedules,
+                        exclude_event_id=event_id,
+                    ):
+                        deduped[f"{c.get('source')}:{c.get('eventId')}"] = c
+                conflicts = list(deduped.values())
+                if conflicts:
+                    return _response(
+                        409,
+                        {
+                            "error": "Event update rejected: the new schedule conflicts with existing commitments.",
+                            "conflicts": conflicts,
+                        },
+                        event,
+                    )
+
+            now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            merged_event["updatedAt"] = now_iso
+            _REPO.put_entity("events", merged_event, "EVENT")
+            return _response(200, {"event": merged_event, "conflicts": conflicts}, event)
+
         if method == "POST" and path == "/api/tasks":
             require_permission(viewer, "create_task")
             if not body.get("title"):
@@ -565,6 +875,81 @@ def lambda_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]
             }
             _REPO.put_entity("tasks", task, "TASK")
             return _response(201, {"task": task}, event)
+
+        if path.startswith("/api/tasks/") and method in ("PATCH", "PUT"):
+            task_id = path.split("/api/tasks/", 1)[1].strip("/")
+            if not task_id or "/" in task_id:
+                return _response(404, {"error": "Task not found."}, event)
+            existing_task = next(
+                (t for t in bundle.get("tasks", []) if t.get("id") == task_id),
+                None,
+            )
+            if not existing_task:
+                return _response(404, {"error": "Task not found in household."}, event)
+
+            viewer_role = viewer.get("role", "")
+            is_creator = existing_task.get("createdById") == viewer["id"]
+            is_assignee = existing_task.get("assignedToId") == viewer["id"]
+            can_assign_any = has_permission(viewer_role, "assign_any_task")
+            if not (can_assign_any or is_creator or is_assignee):
+                return _response(
+                    403,
+                    {"error": "Access denied: you do not have permission to modify this task."},
+                    event,
+                )
+
+            if (
+                "assignedToId" in body
+                and str(body.get("assignedToId") or "") != str(existing_task.get("assignedToId") or "")
+                and not can_assign_any
+            ):
+                return _response(
+                    403,
+                    {"error": "Access denied: only Admin or Parent roles can reassign tasks."},
+                    event,
+                )
+
+            merged_task, err = validate_task_update_payload(
+                existing_task, body, bundle["members"]
+            )
+            if err or not merged_task:
+                return _response(400, {"error": err or "Invalid task update data."}, event)
+
+            if (
+                "assignedToId" in body
+                and "accepted" not in body
+                and merged_task.get("assignedToId") != existing_task.get("assignedToId")
+            ):
+                merged_task["accepted"] = False
+
+            now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            merged_task["updatedAt"] = now_iso
+            _REPO.put_entity("tasks", merged_task, "TASK")
+            return _response(200, {"task": merged_task}, event)
+
+        if path.startswith("/api/tasks/") and method == "DELETE":
+            task_id = path.split("/api/tasks/", 1)[1].strip("/")
+            if not task_id or "/" in task_id:
+                return _response(404, {"error": "Task not found."}, event)
+            existing_task = next(
+                (task for task in bundle.get("tasks", []) if task.get("id") == task_id),
+                None,
+            )
+            if existing_task is None:
+                return _response(404, {"error": "Task not found in household."}, event)
+
+            is_creator = existing_task.get("createdById") == viewer["id"]
+            is_assignee = existing_task.get("assignedToId") == viewer["id"]
+            can_manage_any = has_permission(viewer.get("role", ""), "assign_any_task")
+            if viewer.get("role") == "Child" or not (can_manage_any or is_creator or is_assignee):
+                return _response(
+                    403,
+                    {"error": "Access denied: you do not have permission to delete this task."},
+                    event,
+                )
+            if not _REPO.delete_entity("tasks", household_id, task_id, "TASK"):
+                return _response(404, {"error": "Task not found in household."}, event)
+            return _response(200, {"deleted": True, "taskId": task_id}, event)
 
         if method == "GET" and path == "/api/groceries":
             require_permission(viewer, "manage_groceries")
